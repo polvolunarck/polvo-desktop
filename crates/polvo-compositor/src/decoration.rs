@@ -1,5 +1,6 @@
 //! Decoração do servidor (xdg-decoration, SSD): barra de
-//! título leve com botões fechar/maximizar/minimizar.
+//! título do mockup (ADR 0053): 44 px, título centrado e
+//! só o botão fechar circular à direita.
 //!
 //! Negociação (ver ADR 0049): cliente que cria o objeto
 //! `zxdg_toplevel_decoration_v1` e não pede modo (ou pede
@@ -24,17 +25,17 @@
 //! e só muda o tamanho pedido ao cliente. Em tela cheia a
 //! barra some e o conteúdo ocupa o quadro inteiro.
 //!
-//! Render: retângulos sólidos pelo caminho existente
-//! (`SolidColorRenderElement`, como o cursor software),
-//! intercalados na ordem de empilhamento logo acima da
-//! superfície da janela. Os `SolidColorBuffer` são criados
-//! uma vez por janela decorada e reusados a cada quadro
-//! (`update` só muda tamanho/cor quando mudam); a lista de
-//! retângulos é um array fixo — a decoração não aloca por
-//! quadro (os `Vec` do plano/elementos já existiam).
+//! Render: shader de pixel do `visual.rs` (barra com
+//! cantos superiores arredondados, círculo fechar, sombra
+//! SDF atrás da janela e recorte dos cantos inferiores do
+//! conteúdo), com retângulos sólidos de reserva se a GPU
+//! recusar o shader. Maximizada/tela cheia: sem raio nem
+//! sombra. Os `SolidColorBuffer` de reserva são criados
+//! uma vez por janela decorada e reusados a cada quadro.
 //!
-//! Entrada: clique nos botões fecha/maximiza/minimiza
-//! (reaproveita `window_ops`), arrastar pela barra move
+//! Entrada: clique no círculo fecha (minimizar/maximizar
+//! seguem por atalho/teclado e duplo clique), arrastar
+//! pela barra move
 //! (grab de `grab.rs`, com snap ao soltar), duplo clique
 //! na barra maximiza/restaura e as bordas do quadro
 //! redimensionam. O clique na decoração nunca é entregue
@@ -61,24 +62,24 @@ use crate::server::{PolvoRenderElement, ServerState};
 use crate::window::Placement;
 
 /// Altura da barra de título SSD, em px lógicos.
-pub const TITLEBAR_HEIGHT: i32 = 32;
-/// Largura de cada botão da barra, em px lógicos.
-const BUTTON_WIDTH: i32 = 44;
+pub const TITLEBAR_HEIGHT: i32 = 44;
+/// Diâmetro do círculo fechar, em px lógicos.
+pub const CLOSE_DIAMETER: i32 = 26;
+/// Margem do círculo fechar à borda direita, em px.
+pub const CLOSE_MARGIN: i32 = 12;
 /// Zona de redimensionamento nas bordas do quadro, em px.
 const RESIZE_BORDER: i32 = 5;
 /// Janela de tempo do duplo clique na barra, em ms.
 const DOUBLE_CLICK_MS: u128 = 400;
-/// Respiro do título à esquerda da barra, em px.
-const TITLE_PADDING: i32 = 12;
-
-/// Largura disponível para o título: quadro menos os três
-/// botões e os respiros.
+/// Largura disponível para o título centrado: quadro
+/// menos o espaço do fechar dos dois lados (centrado de
+/// verdade, sem encostar no botão).
 fn title_max_width(frame: Rect) -> i32 {
-    (frame.2 - 3 * BUTTON_WIDTH - 2 * TITLE_PADDING).max(0)
+    (frame.2 - 2 * (CLOSE_MARGIN + CLOSE_DIAMETER + 12)).max(0)
 }
-/// Retângulos sólidos de uma barra (fundo, 3 botões,
-/// glifos) — array fixo, sem alocação por quadro.
-const RECT_COUNT: usize = 12;
+/// Retângulos sólidos de reserva de uma barra (fundo,
+/// fundo do fechar, X) — array fixo, sem alocação.
+const RECT_COUNT: usize = 7;
 
 /// Modo de decoração negociado de uma janela.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,12 +93,8 @@ pub enum DecorationMode {
 /// O que um ponto da decoração de uma janela é.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecorationHit {
-    /// Botão fechar.
+    /// Botão fechar (único da barra — mockup).
     Close,
-    /// Botão maximizar/restaurar.
-    Maximize,
-    /// Botão minimizar.
-    Minimize,
     /// Barra de título (arrastar move; duplo clique
     /// maximiza/restaura).
     Titlebar,
@@ -115,8 +112,8 @@ pub(crate) struct WindowDecoration {
     /// Título rasterizado (recriado só quando título, foco
     /// ou largura disponível mudam — nunca por quadro).
     title_buffer: Option<MemoryRenderBuffer>,
-    /// Chave do título rasterizado: (texto, focada, largura).
-    title_key: Option<(String, bool, i32)>,
+    /// Chave do título: (texto, focada, tema claro, largura).
+    title_key: Option<(String, bool, bool, i32)>,
 }
 
 impl WindowDecoration {
@@ -130,16 +127,23 @@ impl WindowDecoration {
     }
 }
 
-/// Retângulos dos botões (minimizar, maximizar, fechar —
-/// ordem GNOME, fechar encostado à direita) para um quadro
-/// externo. Janela estreita demais pode sobrepor botões ao
-/// título; os botões vencem no hit-test.
-pub fn button_rects(frame: Rect) -> [Rect; 3] {
-    let (x, y, w, _) = frame;
-    let close = (x + w - BUTTON_WIDTH, y, BUTTON_WIDTH, TITLEBAR_HEIGHT);
-    let maximize = (close.0 - BUTTON_WIDTH, y, BUTTON_WIDTH, TITLEBAR_HEIGHT);
-    let minimize = (maximize.0 - BUTTON_WIDTH, y, BUTTON_WIDTH, TITLEBAR_HEIGHT);
-    [minimize, maximize, close]
+/// Centro do círculo fechar de um quadro externo.
+pub fn close_center(frame: Rect) -> (i32, i32) {
+    (
+        frame.0 + frame.2 - CLOSE_MARGIN - CLOSE_DIAMETER / 2,
+        frame.1 + TITLEBAR_HEIGHT / 2,
+    )
+}
+
+/// Retângulo do círculo fechar (quadrado que o contém).
+pub fn close_rect(frame: Rect) -> Rect {
+    let (cx, cy) = close_center(frame);
+    (
+        cx - CLOSE_DIAMETER / 2,
+        cy - CLOSE_DIAMETER / 2,
+        CLOSE_DIAMETER,
+        CLOSE_DIAMETER,
+    )
 }
 
 fn contains(rect: Rect, x: f64, y: f64) -> bool {
@@ -159,15 +163,11 @@ pub fn hit_test(frame: Rect, x: f64, y: f64) -> Option<DecorationHit> {
     if !contains(frame, x, y) {
         return None;
     }
-    let [minimize, maximize, close] = button_rects(frame);
-    if contains(close, x, y) {
+    let (cx, cy) = close_center(frame);
+    let (dx, dy) = (x - cx as f64, y - cy as f64);
+    // Alvo um pouco maior que o círculo desenhado.
+    if dx * dx + dy * dy <= 16.0 * 16.0 {
         return Some(DecorationHit::Close);
-    }
-    if contains(maximize, x, y) {
-        return Some(DecorationHit::Maximize);
-    }
-    if contains(minimize, x, y) {
-        return Some(DecorationHit::Minimize);
     }
     let edges = Edges {
         left: x < (frame.0 + RESIZE_BORDER) as f64,
@@ -184,80 +184,63 @@ pub fn hit_test(frame: Rect, x: f64, y: f64) -> Option<DecorationHit> {
     None
 }
 
-/// Cores da barra (tema escuro do Polvo, como o painel e
-/// o cursor): fundo focado/desfocado, botão, fechar e
-/// glifo.
-mod colors {
-    pub const BAR_FOCUSED: [f32; 4] = [0.10, 0.14, 0.20, 1.0];
-    pub const BAR_UNFOCUSED: [f32; 4] = [0.07, 0.09, 0.13, 1.0];
-    pub const BUTTON: [f32; 4] = [0.16, 0.21, 0.29, 1.0];
-    pub const CLOSE: [f32; 4] = [0.62, 0.18, 0.16, 1.0];
-    pub const GLYPH: [f32; 4] = [0.90, 0.93, 0.95, 1.0];
-    pub const GLYPH_DIM: [f32; 4] = [0.55, 0.60, 0.66, 1.0];
+/// Cores da barra do mockup: escura `#2a2a32`, clara
+/// `#ebebeb`; fechar é branco a 10% sobre a barra (preto a
+/// 8% na clara) e o glifo acompanha o tema.
+pub mod colors {
+    use crate::visual::hex;
+    pub fn bar(light: bool, focused: bool) -> [f32; 4] {
+        match (light, focused) {
+            (false, true) => hex(0x2a2a32),
+            (false, false) => hex(0x232329),
+            (true, true) => hex(0xebebeb),
+            (true, false) => hex(0xe2e2e2),
+        }
+    }
+    pub fn glyph(light: bool, focused: bool) -> [f32; 4] {
+        match (light, focused) {
+            (false, true) => hex(0xffffff),
+            (false, false) => hex(0xb8b8c0),
+            (true, true) => hex(0x1d1d23),
+            (true, false) => hex(0x5a5a62),
+        }
+    }
+    /// Fundo do círculo fechar já composto sobre a barra
+    /// (para o caminho sólido; o shader compõe sozinho).
+    pub fn close_bg(light: bool, focused: bool) -> [f32; 4] {
+        let bar = bar(light, focused);
+        let (over, a) = if light {
+            ([0.0, 0.0, 0.0], 0.08)
+        } else {
+            ([1.0, 1.0, 1.0], 0.10)
+        };
+        [
+            bar[0] * (1.0 - a) + over[0] * a,
+            bar[1] * (1.0 - a) + over[1] * a,
+            bar[2] * (1.0 - a) + over[2] * a,
+            1.0,
+        ]
+    }
 }
 
-/// Retângulos (posição/tamanho lógicos + cor) da barra de
-/// um quadro: fundo, fundo dos 3 botões e glifos
-/// (minimizar = traço, maximizar = quadrado, restaurar =
-/// dois quadrados deslocados, fechar = X de quadradinhos).
-/// Função pura sobre array fixo — zero alocação.
-pub fn titlebar_rects(
-    frame: Rect,
-    focused: bool,
-    maximized: bool,
-) -> [(Rect, [f32; 4]); RECT_COUNT] {
-    let bar = if focused {
-        colors::BAR_FOCUSED
-    } else {
-        colors::BAR_UNFOCUSED
-    };
-    let glyph = if focused {
-        colors::GLYPH
-    } else {
-        colors::GLYPH_DIM
-    };
-    let [minimize, maximize, close] = button_rects(frame);
-    let center = |rect: Rect| (rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
-    let (min_cx, min_cy) = center(minimize);
-    let (max_cx, max_cy) = center(maximize);
-    let (close_cx, close_cy) = center(close);
-    // Maximizar: quadrado de 10 px (contorno via quadrado
-    // do glifo + miolo da cor do botão). Restaurar: o
-    // mesmo par deslocado para o canto.
-    let (max_glyph, max_inner) = if maximized {
-        (
-            (max_cx - 3, max_cy - 7, 10, 10),
-            (max_cx - 1, max_cy - 5, 6, 6),
-        )
-    } else {
-        (
-            (max_cx - 5, max_cy - 5, 10, 10),
-            (max_cx - 3, max_cy - 3, 6, 6),
-        )
-    };
+/// Retângulos sólidos de reserva da barra (fundo, fundo do
+/// fechar, X de quadradinhos) e silhueta do fantasma de
+/// fecho. Função pura sobre array fixo — zero alocação.
+pub fn titlebar_rects(frame: Rect, focused: bool, light: bool) -> [(Rect, [f32; 4]); RECT_COUNT] {
+    let (cx, cy) = close_center(frame);
+    let glyph = colors::glyph(light, focused);
     [
-        // Fundo da barra.
-        ((frame.0, frame.1, frame.2, TITLEBAR_HEIGHT), bar),
-        // Fundo dos botões.
-        (inset(minimize, 6, 6), colors::BUTTON),
-        (inset(maximize, 6, 6), colors::BUTTON),
-        (inset(close, 6, 6), colors::CLOSE),
-        // Minimizar: traço horizontal.
-        ((min_cx - 5, min_cy + 3, 10, 2), glyph),
-        // Maximizar/restaurar.
-        (max_glyph, glyph),
-        (max_inner, colors::BUTTON),
-        // Fechar: X de 5 quadradinhos de 2 px.
-        ((close_cx - 5, close_cy - 5, 2, 2), glyph),
-        ((close_cx + 3, close_cy - 5, 2, 2), glyph),
-        ((close_cx - 1, close_cy - 1, 2, 2), glyph),
-        ((close_cx - 5, close_cy + 3, 2, 2), glyph),
-        ((close_cx + 3, close_cy + 3, 2, 2), glyph),
+        (
+            (frame.0, frame.1, frame.2, TITLEBAR_HEIGHT),
+            colors::bar(light, focused),
+        ),
+        (close_rect(frame), colors::close_bg(light, focused)),
+        ((cx - 5, cy - 5, 2, 2), glyph),
+        ((cx + 3, cy - 5, 2, 2), glyph),
+        ((cx - 1, cy - 1, 2, 2), glyph),
+        ((cx - 5, cy + 3, 2, 2), glyph),
+        ((cx + 3, cy + 3, 2, 2), glyph),
     ]
-}
-
-fn inset(rect: Rect, dx: i32, dy: i32) -> Rect {
-    (rect.0 + dx, rect.1 + dy, rect.2 - 2 * dx, rect.3 - 2 * dy)
 }
 
 impl ServerState {
@@ -353,7 +336,18 @@ impl ServerState {
             return;
         };
         if let Some(output) = self.primary_output_name() {
-            self.damage_output(&output, geometry);
+            // Inclui a margem da sombra: mover/fechar não
+            // deixa rastro dela no fundo.
+            let m = crate::visual::SHADOW_MARGIN;
+            self.damage_output(
+                &output,
+                (
+                    geometry.0 - m,
+                    geometry.1 - m,
+                    geometry.2 + 2 * m,
+                    geometry.3 + 2 * m,
+                ),
+            );
         }
     }
 
@@ -415,7 +409,8 @@ impl ServerState {
             };
             (window.geometry, window.focused, window.placement)
         };
-        let rects = titlebar_rects(geometry, focused, placement == Placement::Maximized);
+        let light = self.visual_light;
+        let rects = titlebar_rects(geometry, focused, light);
         // Retângulos no espaço visual (animação) ou os do
         // modelo, sem animação.
         let visual = visual.unwrap_or_else(|| FrameVisual::of_frame(geometry));
@@ -454,7 +449,7 @@ impl ServerState {
                     geometry,
                     visual.rect,
                     (
-                        (geometry.0 + TITLE_PADDING) as f32,
+                        (geometry.0 + (geometry.2 - title_max_width(geometry)) / 2) as f32,
                         geometry.1 as f32,
                         title_max_width(geometry) as f32,
                         TITLEBAR_HEIGHT as f32,
@@ -484,6 +479,53 @@ impl ServerState {
                 )
                 .ok()
             });
+        // Barra por shader (cantos + círculo + X): título
+        // na frente, barra logo atrás. Maximizada sem raio.
+        if let Some(programs) = self.visual_programs(renderer) {
+            if let Some(title) = title_element {
+                elements.push(PolvoRenderElement::Title(title));
+            }
+            let sx = if geometry.2 > 0 {
+                visual.rect.2 / geometry.2 as f32
+            } else {
+                1.0
+            };
+            let radius = if placement == Placement::Maximized {
+                0.0
+            } else {
+                crate::visual::WINDOW_RADIUS * sx
+            };
+            let area = Rectangle::new(
+                Point::from((visual.rect.0.round() as i32, visual.rect.1.round() as i32)),
+                Size::from((
+                    visual.rect.2.round().max(0.0) as i32,
+                    (TITLEBAR_HEIGHT as f32 * sx).round().max(0.0) as i32,
+                )),
+            );
+            let close_over = if light {
+                [0.0, 0.0, 0.0, 0.08]
+            } else {
+                [1.0, 1.0, 1.0, 0.10]
+            };
+            elements.push(PolvoRenderElement::Pixel(crate::visual::pixel_element(
+                &programs,
+                area,
+                visual.alpha,
+                crate::visual::mode::TITLEBAR,
+                [
+                    radius,
+                    TITLEBAR_HEIGHT as f32 * sx,
+                    CLOSE_DIAMETER as f32 * sx,
+                    CLOSE_MARGIN as f32 * sx,
+                ],
+                (
+                    colors::bar(light, focused),
+                    close_over,
+                    colors::glyph(light, focused),
+                ),
+            )));
+            return;
+        }
         let Some(decoration) = self.protocols.decorations.get_mut(surface) else {
             return;
         };
@@ -535,7 +577,7 @@ impl ServerState {
             (title, window.focused, window.geometry)
         };
         let max_width = title_max_width(geometry);
-        let key = (title, focused, max_width);
+        let key = (title, focused, self.visual_light, max_width);
         let Some(decoration) = self.protocols.decorations.get_mut(surface) else {
             return false;
         };
@@ -562,12 +604,9 @@ impl ServerState {
             }
             return true;
         };
-        let layout = engine.layout(&key.0, 13.0, false, Some(max_width as f32));
-        let color = if focused {
-            colors::GLYPH
-        } else {
-            colors::GLYPH_DIM
-        };
+        let layout = engine.layout_styled(&key.0, 14.0, 600, None, Some(max_width as f32));
+        let color = colors::glyph(key.2, focused);
+        let x_offset = ((max_width as f32 - layout.width) / 2.0).max(0.0) as i32;
         let mut buffer = MemoryRenderBuffer::new(
             Fourcc::Argb8888,
             (max_width, TITLEBAR_HEIGHT),
@@ -583,7 +622,7 @@ impl ServerState {
                 }
                 let baseline = (TITLEBAR_HEIGHT as f32 - layout.height) / 2.0;
                 for glyph in &layout.glyphs {
-                    let gx = glyph.x;
+                    let gx = glyph.x + x_offset;
                     let gy = glyph.y + baseline as i32;
                     for row in 0..glyph.height as i32 {
                         let y = gy + row;
@@ -632,7 +671,7 @@ impl ServerState {
     /// e executa o botão / começa o grab de mover ou
     /// redimensionar. Devolve `true` se o clique foi da
     /// decoração (não entregar ao cliente). O soltar do
-    /// botão de uma ação (fechar/minimizar/maximizar) é
+    /// botão de fechar é
     /// engolido pelo `send_pointer_button` via
     /// `protocols.decoration_press`; o soltar de um grab
     /// vai para o grab, como no mover do cliente.
@@ -666,15 +705,6 @@ impl ServerState {
             DecorationHit::Close => {
                 self.protocols.decoration_press = Some(button);
                 self.close_window(window_id);
-            }
-            DecorationHit::Minimize => {
-                self.protocols.decoration_press = Some(button);
-                self.minimize_window(window_id);
-                self.refresh_keyboard_focus();
-            }
-            DecorationHit::Maximize => {
-                self.protocols.decoration_press = Some(button);
-                self.toggle_maximize(window_id);
             }
             DecorationHit::Titlebar => {
                 let now = Instant::now();
@@ -742,49 +772,45 @@ impl ServerState {
 mod tests {
     use super::*;
 
-    // Quadro flutuante típico: (360, 207) 800×632 (conteúdo
-    // 800×600 + barra de 32).
+    // Quadro flutuante típico: (384, 242) 800×644
+    // (conteúdo 800×600 + barra de 44).
     fn frame() -> Rect {
-        (360, 207, 800, 632)
+        (384, 242, 800, 644)
     }
 
     #[test]
-    fn buttons_are_minimize_maximize_close_from_the_right() {
-        let [minimize, maximize, close] = button_rects(frame());
-        assert_eq!(close, (1116, 207, 44, 32));
-        assert_eq!(maximize, (1072, 207, 44, 32));
-        assert_eq!(minimize, (1028, 207, 44, 32));
-    }
-
-    #[test]
-    fn hit_test_buttons_titlebar_edges_and_content() {
-        assert_eq!(hit_test(frame(), 1138.0, 223.0), Some(DecorationHit::Close));
+    fn only_close_button_at_right() {
+        assert_eq!(close_center(frame()), (384 + 800 - 12 - 13, 242 + 22));
+        assert_eq!(close_rect(frame()).2, 26);
+        // Onde ficavam minimizar/maximizar agora é barra.
         assert_eq!(
-            hit_test(frame(), 1094.0, 223.0),
-            Some(DecorationHit::Maximize)
-        );
-        assert_eq!(
-            hit_test(frame(), 1050.0, 223.0),
-            Some(DecorationHit::Minimize)
-        );
-        assert_eq!(
-            hit_test(frame(), 500.0, 223.0),
+            hit_test(frame(), 384.0 + 800.0 - 90.0, 264.0),
             Some(DecorationHit::Titlebar)
         );
-        // Conteúdo do cliente: sem hit de decoração.
-        assert_eq!(hit_test(frame(), 500.0, 400.0), None);
-        // Fora da janela.
-        assert_eq!(hit_test(frame(), 100.0, 100.0), None);
-        // Bordas redimensionam, cantos nas duas direções.
+    }
+
+    #[test]
+    fn hit_test_close_titlebar_edges_and_content() {
+        let (cx, cy) = close_center(frame());
         assert_eq!(
-            hit_test(frame(), 361.0, 400.0),
+            hit_test(frame(), cx as f64, cy as f64),
+            Some(DecorationHit::Close)
+        );
+        assert_eq!(
+            hit_test(frame(), 500.0, 264.0),
+            Some(DecorationHit::Titlebar)
+        );
+        assert_eq!(hit_test(frame(), 500.0, 500.0), None);
+        assert_eq!(hit_test(frame(), 100.0, 100.0), None);
+        assert_eq!(
+            hit_test(frame(), 385.0, 500.0),
             Some(DecorationHit::Resize(Edges {
                 left: true,
                 ..Default::default()
             }))
         );
         assert_eq!(
-            hit_test(frame(), 1159.0, 838.0),
+            hit_test(frame(), 1183.0, 885.0),
             Some(DecorationHit::Resize(Edges {
                 right: true,
                 bottom: true,
@@ -794,22 +820,16 @@ mod tests {
     }
 
     #[test]
-    fn titlebar_rects_cover_bar_and_buttons() {
+    fn titlebar_rects_cover_bar_and_close() {
         let rects = titlebar_rects(frame(), true, false);
-        assert_eq!(rects[0].0, (360, 207, 800, 32));
-        // Fundo dos botões dentro dos retângulos de clique.
-        let [minimize, maximize, close] = button_rects(frame());
-        for (rect, button) in rects[1..4].iter().zip([minimize, maximize, close]) {
-            assert!(rect.0 .0 >= button.0 && rect.0 .1 >= button.1);
-            assert!(rect.0 .0 + rect.0 .2 <= button.0 + button.2);
-            assert!(rect.0 .1 + rect.0 .3 <= button.1 + button.3);
-        }
-        // Desfocada muda a cor da barra e do glifo.
-        let unfocused = titlebar_rects(frame(), false, false);
-        assert_ne!(rects[0].1, unfocused[0].1);
-        assert_ne!(rects[4].1, unfocused[4].1);
-        // Maximizada muda o glifo (restaurar).
-        let maximized = titlebar_rects(frame(), true, true);
-        assert_ne!(rects[5].0, maximized[5].0);
+        assert_eq!(rects[0].0, (384, 242, 800, 44));
+        assert_eq!(rects[0].1, colors::bar(false, true));
+        assert_eq!(rects[1].0, close_rect(frame()));
+        // Desfocada e tema claro mudam a barra.
+        assert_ne!(rects[0].1, titlebar_rects(frame(), false, false)[0].1);
+        assert_eq!(
+            titlebar_rects(frame(), true, true)[0].1,
+            crate::visual::hex(0xebebeb)
+        );
     }
 }

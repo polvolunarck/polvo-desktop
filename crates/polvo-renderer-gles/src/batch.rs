@@ -6,16 +6,17 @@
 //! chamada `draw_arrays` por grupo. Sem alocação por quadro: os
 //! vetores são reutilizados (`clear`, não recriados).
 //!
-//! Layout de cada vértice (22 floats):
-//! `pos(2) uv(2) color(4) color2(4) rect(4) misc(4) grad(2)`.
-//! `misc = (radius, border_width, mode, 0)`; `mode`: 0 sólido,
+//! Layout de cada vértice (26 floats):
+//! `pos(2) uv(2) color(4) color2(4) color_mid(4) rect(4)
+//! misc(4) grad(2)`.
+//! `misc = (radius, border_width, mode, mid_pos)`; `mode`: 0 sólido,
 //! 1 gradiente, 2 textura, 3 borda. `grad` é a direção do gradiente
 //! já escalada para que `t = dot(pos - centro, grad) + 0.5` caia em
 //! [0, 1] no retângulo (ver `gradient_vector`).
 
 use polvo_renderer::{Color, Rect};
 
-pub const FLOATS_PER_VERTEX: usize = 22;
+pub const FLOATS_PER_VERTEX: usize = 26;
 pub const VERTICES_PER_QUAD: usize = 6;
 
 /// Chave de agrupamento: quads com a mesma chave saem numa única
@@ -58,6 +59,10 @@ pub struct QuadSpec {
     pub color: Color,
     /// Cor secundária (gradiente-fim, cor da borda).
     pub color2: Color,
+    /// Parada do meio do gradiente (ignorada se `mid_pos < 0`).
+    pub color_mid: Color,
+    /// Posição da parada do meio em [0, 1]; negativo = sem meio.
+    pub mid_pos: f32,
     pub radius: f32,
     pub border_w: f32,
     /// Direção do gradiente já escalada (ver `gradient_vector`).
@@ -127,7 +132,13 @@ impl QuadBatch {
             spec.sdf_rect.width as f32,
             spec.sdf_rect.height as f32,
         ];
-        let misc = [spec.radius, spec.border_w, spec.key.mode(), 0.0];
+        let cm = [
+            spec.color_mid.r as f32 / 255.0,
+            spec.color_mid.g as f32 / 255.0,
+            spec.color_mid.b as f32 / 255.0,
+            spec.color_mid.a as f32 / 255.0,
+        ];
+        let misc = [spec.radius, spec.border_w, spec.key.mode(), spec.mid_pos];
         let grad = [spec.grad.0, spec.grad.1];
         // Dois triângulos: TL, TR, BR, TL, BR, BL.
         let corners = [
@@ -147,10 +158,11 @@ impl QuadBatch {
             data[o + 3] = *pv;
             data[o + 4..o + 8].copy_from_slice(&c);
             data[o + 8..o + 12].copy_from_slice(&c2);
-            data[o + 12..o + 16].copy_from_slice(&rect);
-            data[o + 16..o + 20].copy_from_slice(&misc);
-            data[o + 20] = grad[0];
-            data[o + 21] = grad[1];
+            data[o + 12..o + 16].copy_from_slice(&cm);
+            data[o + 16..o + 20].copy_from_slice(&rect);
+            data[o + 20..o + 24].copy_from_slice(&misc);
+            data[o + 24] = grad[0];
+            data[o + 25] = grad[1];
         }
         self.quads.push((spec.key, data));
     }
@@ -201,6 +213,8 @@ mod tests {
             uv: (0.0, 0.0, 1.0, 1.0),
             color: Color::rgb(255, 0, 0),
             color2: Color::rgb(0, 0, 255),
+            color_mid: Color::rgb(0, 255, 0),
+            mid_pos: 0.55,
             radius: 0.0,
             border_w: 0.0,
             grad: (0.0, 0.0),
@@ -247,8 +261,11 @@ mod tests {
         assert_eq!(verts[4], 1.0);
         assert_eq!(verts[5], 0.0);
         assert_eq!(verts[7], 1.0);
-        // misc.mode em [18] = 0 (sólido).
-        assert_eq!(verts[18], 0.0);
+        // misc.mode em [22] = 0 (sólido); mid_pos em [23].
+        assert_eq!(verts[22], 0.0);
+        assert_eq!(verts[23], 0.55);
+        // color_mid em [12..16).
+        assert_eq!(verts[13], 1.0);
         // Terceiro vértice (canto inferior direito): pos (20, 10).
         let o = 2 * FLOATS_PER_VERTEX;
         assert_eq!(verts[o], 20.0);

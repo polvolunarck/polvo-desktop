@@ -51,7 +51,6 @@ use crate::decoration::titlebar_rects;
 use crate::layout::Rect;
 use crate::server::{PolvoRenderElement, RenderPlan, ServerState};
 use crate::surface::{SurfaceRole, SurfaceState as ModelSurface};
-use crate::window::Placement;
 
 /// Duração da abertura (escala + alfa).
 pub const OPEN_DURATION: Duration = Duration::from_millis(180);
@@ -845,12 +844,7 @@ impl ServerState {
             visual.rect.3.round() as i32,
         );
         let decoration = if self.titlebar_height(window_id) > 0 {
-            titlebar_rects(
-                frame,
-                window.focused,
-                window.placement == Placement::Maximized,
-            )
-            .to_vec()
+            titlebar_rects(frame, window.focused, self.visual_light).to_vec()
         } else {
             Vec::new()
         };

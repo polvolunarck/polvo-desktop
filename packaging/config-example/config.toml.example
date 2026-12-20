@@ -24,14 +24,11 @@ dock_position = "bottom"
 # Altura do painel superior, em px lógicos.
 panel_height = 32
 
-# Altura do dock, em px lógicos (32–128).
-dock_size = 64
-
 # Mostra os segundos no relógio do painel.
 show_seconds = false
 
-# Cor de destaque: "teal" (padrão), "purple", "orange" ou "blue".
-accent = "teal"
+# Cor de destaque: "blue" (padrão, azul do tema), "teal", "purple" ou "orange".
+accent = "blue"
 
 # Favoritos do dock: ids de arquivos .desktop (ex.: "foot",
 # "org.gnome.Epiphany"). Ids desconhecidos são ignorados, nunca erro.

@@ -590,6 +590,8 @@ impl GlesRenderer {
                         uv: (0.0, 0.0, 0.0, 0.0),
                         color: *color,
                         color2: Color::rgba(0, 0, 0, 0),
+                        color_mid: Color::rgba(0, 0, 0, 0),
+                        mid_pos: -1.0,
                         radius: r,
                         border_w: 0.0,
                         grad: (0.0, 0.0),
@@ -611,6 +613,8 @@ impl GlesRenderer {
                         uv: (0.0, 0.0, 0.0, 0.0),
                         color: gradient.start,
                         color2: gradient.end,
+                        color_mid: gradient.mid.map(|(c, _)| c).unwrap_or(gradient.end),
+                        mid_pos: gradient.mid.map(|(_, pos)| pos).unwrap_or(-1.0),
                         radius: r,
                         border_w: 0.0,
                         grad: gradient_vector(pr, gradient.angle_deg),
@@ -633,6 +637,8 @@ impl GlesRenderer {
                         uv: (0.0, 0.0, 0.0, 0.0),
                         color: Color::rgba(0, 0, 0, 0),
                         color2: border.color,
+                        color_mid: Color::rgba(0, 0, 0, 0),
+                        mid_pos: -1.0,
                         radius: r,
                         border_w: bw,
                         grad: (0.0, 0.0),
@@ -666,6 +672,8 @@ impl GlesRenderer {
                             uv: (0.0, 0.0, 0.0, 0.0),
                             color: c,
                             color2: Color::rgba(0, 0, 0, 0),
+                            color_mid: Color::rgba(0, 0, 0, 0),
+                            mid_pos: -1.0,
                             radius: r + expand as f32,
                             border_w: 0.0,
                             grad: (0.0, 0.0),
@@ -693,6 +701,8 @@ impl GlesRenderer {
                         uv,
                         color,
                         color2: Color::rgba(0, 0, 0, 0),
+                        color_mid: Color::rgba(0, 0, 0, 0),
+                        mid_pos: -1.0,
                         radius: 0.0,
                         border_w: 0.0,
                         grad: (0.0, 0.0),
@@ -721,10 +731,11 @@ impl GlesRenderer {
         clip: &Rect,
     ) {
         let size_px = style.size_px * self.scale;
-        let layout = self.text_engine.layout(
+        let layout = self.text_engine.layout_styled(
             text,
             size_px,
-            style.weight == FontWeight::Bold,
+            style.weight.value(),
+            None,
             max_width.map(|w| w * self.scale),
         );
         let mut ox = self.phys(x);
@@ -760,6 +771,8 @@ impl GlesRenderer {
                             uv: cuv,
                             color: style.color,
                             color2: Color::rgba(0, 0, 0, 0),
+                            color_mid: Color::rgba(0, 0, 0, 0),
+                            mid_pos: -1.0,
                             radius: 0.0,
                             border_w: 0.0,
                             grad: (0.0, 0.0),
@@ -783,6 +796,8 @@ impl GlesRenderer {
                             uv,
                             color: Color::rgba(255, 255, 255, 255),
                             color2: Color::rgba(0, 0, 0, 0),
+                            color_mid: Color::rgba(0, 0, 0, 0),
+                            mid_pos: -1.0,
                             radius: 0.0,
                             border_w: 0.0,
                             grad: (0.0, 0.0),
@@ -898,9 +913,10 @@ impl GlesRenderer {
             attrib(&self.gl, "a_uv", 2, 2 * 4);
             attrib(&self.gl, "a_color", 4, 4 * 4);
             attrib(&self.gl, "a_color2", 4, 8 * 4);
-            attrib(&self.gl, "a_rect", 4, 12 * 4);
-            attrib(&self.gl, "a_misc", 4, 16 * 4);
-            attrib(&self.gl, "a_grad", 2, 20 * 4);
+            attrib(&self.gl, "a_color_mid", 4, 12 * 4);
+            attrib(&self.gl, "a_rect", 4, 16 * 4);
+            attrib(&self.gl, "a_misc", 4, 20 * 4);
+            attrib(&self.gl, "a_grad", 2, 24 * 4);
 
             for (key, first, count) in groups {
                 match key {
@@ -962,6 +978,8 @@ impl GlesRenderer {
                     uv: (0.0, 0.0, 0.0, 0.0),
                     color: clear,
                     color2: Color::rgba(0, 0, 0, 0),
+                    color_mid: Color::rgba(0, 0, 0, 0),
+                    mid_pos: -1.0,
                     radius: 0.0,
                     border_w: 0.0,
                     grad: (0.0, 0.0),
@@ -1089,7 +1107,12 @@ impl Renderer for GlesRenderer {
     }
 
     fn measure_text(&mut self, text: &str, size_px: f32) -> (f32, f32) {
-        self.text_engine.measure(text, size_px, false)
+        self.measure_text_styled(text, size_px, FontWeight::Regular)
+    }
+
+    fn measure_text_styled(&mut self, text: &str, size_px: f32, weight: FontWeight) -> (f32, f32) {
+        self.text_engine
+            .measure_styled(text, size_px, weight.value())
     }
 
     fn set_visible(&mut self, visible: bool) {

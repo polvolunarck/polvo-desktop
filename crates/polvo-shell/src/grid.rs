@@ -108,15 +108,12 @@ impl GridModel {
         renderer: &mut dyn Renderer,
     ) -> Scene {
         let mut scene = Scene::new();
-        scene.fill_rect(
-            Rect::new(0, 0, self.width, self.height),
-            theme.overlay_bg,
-            0,
-        );
+        scene.clear(theme.overlay_bg);
+        crate::theme::draw_wallpaper(&mut scene, theme, Rect::new(0, 0, self.width, self.height));
         let title_style = TextStyle::new(20.0, theme.card_text).bold();
         scene.text("Aplicativos", 24, 24, title_style, None);
         let search_rect = Rect::new(24, 64, (self.width - 48).min(480), 36);
-        scene.fill_rect(search_rect, theme.card_bg, 8);
+        scene.fill_rect(search_rect, theme.card_bg, 18);
         let query = if self.query.is_empty() {
             "Buscar aplicativos…".to_string()
         } else {

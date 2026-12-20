@@ -300,7 +300,12 @@ pub fn hit_test(rows: &[QuickRow], x: i32, y: i32, width: u32) -> Option<QuickAc
 pub fn scene(rows: &[QuickRow], status: Option<&str>, theme: &Theme, width: u32) -> Scene {
     let mut scene = Scene::new();
     let height = QS_TOP + rows.len() as i32 * QS_ROW_H + 48;
-    scene.fill_rect(Rect::new(0, 0, width, height as u32), theme.overlay_bg, 0);
+    scene.clear(theme.overlay_bg);
+    scene.gradient(
+        Rect::new(0, 0, width, height as u32),
+        theme.overview_gradient(),
+        0,
+    );
     let title = TextStyle::new(20.0, theme.card_text).bold();
     scene.text("Configurações rápidas", QS_LEFT, 24, title, None);
     for (i, row) in rows.iter().enumerate() {

@@ -190,18 +190,24 @@ impl SoftwareRenderer {
         }
         let top = rect.y;
         let bottom = rect.y + rect.height as i32;
-        let inset = |edge: i32| -> f32 {
+        let inset = |center_y: f32| -> f32 {
             // Distância do centro da linha ao centro do círculo do canto.
-            let dyc = (y as f32 + 0.5) - (edge as f32 + r as f32 - 0.5);
+            let dyc = (y as f32 + 0.5) - center_y;
             if dyc.abs() >= r as f32 {
                 return 0.0;
             }
             let half_chord = ((r * r) as f32 - dyc * dyc).sqrt();
             r as f32 - half_chord
         };
-        let top_inset = if y < top + r { inset(top) } else { 0.0 };
+        let top_inset = if y < top + r {
+            inset(top as f32 + r as f32 - 0.5)
+        } else {
+            0.0
+        };
+        // Centro do círculo inferior: bottom - r (o sinal
+        // trocado aqui deixava os cantos de baixo quadrados).
         let bot_inset = if y >= bottom - r {
-            inset(bottom - 1)
+            inset(bottom as f32 - r as f32 + 0.5)
         } else {
             0.0
         };
@@ -555,10 +561,11 @@ impl SoftwareRenderer {
             return;
         };
         let size_px = style.size_px * self.scale;
-        let layout = engine.layout(
+        let layout = engine.layout_styled(
             text,
             size_px,
-            style.weight == polvo_renderer::FontWeight::Bold,
+            style.weight.value(),
+            None,
             max_width.map(|w| w * self.scale),
         );
         // Alinhamento dentro de max_width.
@@ -779,8 +786,17 @@ impl Renderer for SoftwareRenderer {
     }
 
     fn measure_text(&mut self, text: &str, size_px: f32) -> (f32, f32) {
+        self.measure_text_styled(text, size_px, polvo_renderer::FontWeight::Regular)
+    }
+
+    fn measure_text_styled(
+        &mut self,
+        text: &str,
+        size_px: f32,
+        weight: polvo_renderer::FontWeight,
+    ) -> (f32, f32) {
         match self.text_engine.as_mut() {
-            Some(engine) => engine.measure(text, size_px, false),
+            Some(engine) => engine.measure_styled(text, size_px, weight.value()),
             None => (0.0, 0.0),
         }
     }
@@ -864,6 +880,10 @@ mod tests {
         assert_eq!(r.pixel(9, 0), Some(Color::rgb(0, 0, 0).as_argb_u32()));
         assert_eq!(r.pixel(5, 5), Some(Color::rgb(255, 255, 255).as_argb_u32()));
         assert_eq!(r.pixel(5, 0), Some(Color::rgb(255, 255, 255).as_argb_u32()));
+        // Cantos inferiores também cortam.
+        assert_eq!(r.pixel(0, 9), Some(Color::rgb(0, 0, 0).as_argb_u32()));
+        assert_eq!(r.pixel(9, 9), Some(Color::rgb(0, 0, 0).as_argb_u32()));
+        assert_eq!(r.pixel(5, 9), Some(Color::rgb(255, 255, 255).as_argb_u32()));
         // Raio 0 não corta nada.
         let mut r2 = renderer(4, 4);
         let mut s2 = Scene::new();

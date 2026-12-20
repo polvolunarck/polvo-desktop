@@ -20,6 +20,7 @@ attribute vec2 a_pos;
 attribute vec2 a_uv;
 attribute vec4 a_color;
 attribute vec4 a_color2;
+attribute vec4 a_color_mid;
 attribute vec4 a_rect;
 attribute vec4 a_misc;
 attribute vec2 a_grad;
@@ -27,6 +28,7 @@ varying vec2 v_pos;
 varying vec2 v_uv;
 varying vec4 v_color;
 varying vec4 v_color2;
+varying vec4 v_color_mid;
 varying vec4 v_rect;
 varying vec4 v_misc;
 varying float v_t;
@@ -39,6 +41,7 @@ void main() {
     v_uv = a_uv;
     v_color = a_color;
     v_color2 = a_color2;
+    v_color_mid = a_color_mid;
     v_rect = a_rect;
     v_misc = a_misc;
     // t do gradiente, linear no quad: exato por interpolação.
@@ -53,6 +56,7 @@ varying vec2 v_pos;
 varying vec2 v_uv;
 varying vec4 v_color;
 varying vec4 v_color2;
+varying vec4 v_color_mid;
 varying vec4 v_rect;
 varying vec4 v_misc;
 varying float v_t;
@@ -72,7 +76,16 @@ void main() {
 
     vec4 col = v_color;
     if (mode > 0.5 && mode < 1.5) {
-        col = mix(v_color, v_color2, clamp(v_t, 0.0, 1.0));
+        float t = clamp(v_t, 0.0, 1.0);
+        float mid_pos = v_misc.w;
+        if (mid_pos > 0.0) {
+            // Três paradas: início -> meio (em mid_pos) -> fim.
+            col = t <= mid_pos
+                ? mix(v_color, v_color_mid, t / mid_pos)
+                : mix(v_color_mid, v_color2, (t - mid_pos) / (1.0 - mid_pos));
+        } else {
+            col = mix(v_color, v_color2, t);
+        }
     } else if (mode > 1.5 && mode < 2.5) {
         vec4 tex = texture2D(u_texture, v_uv);
         col = vec4(v_color.rgb, v_color.a * tex.a);

@@ -150,6 +150,11 @@ render_elements! {
     Solid=SolidColorRenderElement,
     Title=MemoryRenderBufferRenderElement<GlesRenderer>,
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    // Visual do mockup (ADR 0053): papel de parede, sombra
+    // e barra SSD por shader de pixel; conteúdo SSD com
+    // cantos inferiores recortados.
+    Pixel=smithay::backend::renderer::gles::element::PixelShaderElement,
+    Rounded=crate::visual::RoundedSurfaceElement,
     // Superfície escalada pela animação (abrir/minimizar/
     // geometria — ADR 0051): mesma textura, geometria
     // interpolada; sem animação o elemento vai direto.
@@ -447,6 +452,13 @@ pub struct ServerState {
     /// que saída está; o Smithay não expõe o caminho
     /// inverso).
     pub(crate) bound_outputs: HashMap<wl_output::WlOutput, String>,
+    /// Tema claro da config (barra SSD clara — ADR 0053).
+    pub(crate) visual_light: bool,
+    /// Programas do visual, compilados preguiçosamente no
+    /// primeiro quadro com GPU. `Some(None)` = a GPU
+    /// recusou: caminho sólido para sempre (sem retentar
+    /// por quadro).
+    pub(crate) visual_programs: Option<Option<crate::visual::VisualPrograms>>,
 }
 
 /// Tamanho lógico do cursor software (contorno), em px.
@@ -543,6 +555,8 @@ impl ServerState {
             lock: LockManager::new(display_handle),
             dmabuf: DmabufProtocolState::new(),
             bound_outputs: HashMap::new(),
+            visual_light: false,
+            visual_programs: None,
         }
     }
 
@@ -728,6 +742,103 @@ impl ServerState {
     /// ponteiro (frente→fundo: miolo claro, depois o
     /// contorno). Só na saída primária — o modelo de
     /// ponteiro é único (sem layout multi-monitor).
+    /// Programas do visual (cache; compila no primeiro
+    /// quadro com GPU, `None` para sempre se recusar).
+    pub(crate) fn visual_programs(
+        &mut self,
+        renderer: &mut GlesRenderer,
+    ) -> Option<crate::visual::VisualPrograms> {
+        if self.visual_programs.is_none() {
+            self.visual_programs = Some(crate::visual::VisualPrograms::compile(renderer));
+        }
+        self.visual_programs.clone().flatten()
+    }
+
+    /// Sombra da janela SSD dona da superfície, empurrada
+    /// logo ATRÁS do conteúdo (ordem frente→fundo).
+    /// Maximizada/tela cheia/CSD/X11: sem sombra nossa.
+    pub(crate) fn push_window_shadow(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        item: &RenderItem,
+        elements: &mut Vec<PolvoRenderElement>,
+    ) {
+        let Some(window_id) = item.window_id else {
+            return;
+        };
+        if self.titlebar_height(window_id) == 0 {
+            return;
+        }
+        let (geometry, focused, placement) = {
+            let borrowed = self.compositor.borrow();
+            let Some(window) = borrowed.windows().get(window_id) else {
+                return;
+            };
+            (window.geometry, window.focused, window.placement)
+        };
+        if matches!(placement, Placement::Maximized | Placement::Fullscreen) {
+            return;
+        }
+        let Some(programs) = self.visual_programs(renderer) else {
+            return;
+        };
+        let visual = item
+            .visual
+            .unwrap_or_else(|| FrameVisual::of_frame(geometry));
+        let m = crate::visual::SHADOW_MARGIN as f32;
+        let area = Rectangle::new(
+            Point::from((
+                (visual.rect.0 - m).round() as i32,
+                (visual.rect.1 - m).round() as i32,
+            )),
+            Size::from((
+                (visual.rect.2 + 2.0 * m).round().max(0.0) as i32,
+                (visual.rect.3 + 2.0 * m).round().max(0.0) as i32,
+            )),
+        );
+        // Mockup: focada 0 10px 34px rgba(0,0,0,.5);
+        // outras 0 6px 22px rgba(0,0,0,.35).
+        let (blur, alpha_max, dy) = if focused {
+            (34.0, 0.5, 10.0)
+        } else {
+            (22.0, 0.35, 6.0)
+        };
+        elements.push(PolvoRenderElement::Pixel(crate::visual::pixel_element(
+            &programs,
+            area,
+            visual.alpha,
+            crate::visual::mode::SHADOW,
+            [crate::visual::WINDOW_RADIUS, blur, alpha_max, dy],
+            ([0.0; 4], [0.0; 4], [0.0; 4]),
+        )));
+    }
+
+    /// Papel de parede atrás de tudo (gradiente+círculos).
+    pub(crate) fn push_wallpaper(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        output_name: &str,
+        elements: &mut Vec<PolvoRenderElement>,
+    ) {
+        let (w, h) = self
+            .compositor
+            .borrow()
+            .outputs()
+            .get(output_name)
+            .map(|o| o.logical_size())
+            .unwrap_or((1920, 1080));
+        if let Some(programs) = self.visual_programs(renderer) {
+            elements.push(PolvoRenderElement::Pixel(crate::visual::pixel_element(
+                &programs,
+                Rectangle::new(Point::from((0, 0)), Size::from((w as i32, h as i32))),
+                1.0,
+                crate::visual::mode::WALLPAPER,
+                [0.0; 4],
+                crate::visual::WALLPAPER,
+            )));
+        }
+    }
+
     fn cursor_elements(&self, output_name: &str) -> Vec<PolvoRenderElement> {
         // Travado: sem cursor sobre o relógio (ADR 0052).
         if self.is_locked() || self.cursor_hidden() {
@@ -857,12 +968,12 @@ impl ServerState {
                 match geometry {
                     // Com SSD o conteúdo começa abaixo da barra.
                     Some((x, y, _, _)) => {
-                        let bar = self
+                        let (ox, oy) = self
                             .window_ids
                             .get(wl_surface)
-                            .map(|wid| self.titlebar_height(*wid))
-                            .unwrap_or(0);
-                        (x, y + bar)
+                            .map(|wid| self.surface_offset(*wid))
+                            .unwrap_or((0, 0));
+                        (x + ox, y + oy)
                     }
                     None => (0, 0),
                 }
@@ -1292,8 +1403,8 @@ impl ServerState {
                 .unwrap_or(1.0);
             if self.is_locked() {
                 // Travado: só a trava desenha (relógio ou
-                // superfície do cliente de protocolo, sobre
-                // preto — ADR 0052). O plano já veio vazio.
+                // superfície do cliente de protocolo, sobre o
+                // papel de parede — ADR 0053). Plano vazio.
                 self.push_lock_elements(&mut graphics.renderer, &name, scale, &mut elements);
             }
             // Fantasmas de fecho logo abaixo do cursor
@@ -1308,7 +1419,42 @@ impl ServerState {
                     &mut elements,
                 );
                 if let Some(element) = element {
-                    if item.scale == (1.0, 1.0) {
+                    // Conteúdo SSD com cantos inferiores
+                    // recortados (só sem animação de escala;
+                    // maximizada sem raio).
+                    let rounded = if item.scale == (1.0, 1.0) {
+                        item.window_id.and_then(|wid| {
+                            if self.titlebar_height(wid) == 0 {
+                                return None;
+                            }
+                            let placement = self
+                                .compositor
+                                .borrow()
+                                .windows()
+                                .get(wid)
+                                .map(|w| w.placement);
+                            if matches!(
+                                placement,
+                                Some(Placement::Maximized | Placement::Fullscreen)
+                            ) {
+                                return None;
+                            }
+                            self.visual_programs(&mut graphics.renderer)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(programs) = rounded {
+                        let size = element.buffer_size();
+                        elements.push(PolvoRenderElement::Rounded(
+                            crate::visual::RoundedSurfaceElement::new(
+                                element,
+                                programs.texture.clone(),
+                                (size.w as f32, size.h as f32),
+                                crate::visual::WINDOW_RADIUS,
+                            ),
+                        ));
+                    } else if item.scale == (1.0, 1.0) {
                         elements.push(PolvoRenderElement::Surface(element));
                     } else {
                         // Escala da animação em torno do canto
@@ -1327,6 +1473,11 @@ impl ServerState {
                         ));
                     }
                 }
+                // Sombra logo atrás do conteúdo desta janela.
+                self.push_window_shadow(&mut graphics.renderer, item, &mut elements);
+            }
+            if !self.is_locked() {
+                self.push_wallpaper(&mut graphics.renderer, &name, &mut elements);
             }
             log::debug!(
                 "quadro {name}: plano={} superfícies, elementos={} dano_rects={damage_rects}",
@@ -2159,11 +2310,38 @@ impl ServerState {
             // ou buffer/buffer_scale) — sem dividir pela
             // escala da saída outra vez.
             let (w, h) = (record.width as f64, record.height as f64);
-            if x >= record.x as f64
-                && x < record.x as f64 + w
-                && y >= record.y as f64
-                && y < record.y as f64 + h
+            if x < record.x as f64
+                || x >= record.x as f64 + w
+                || y < record.y as f64
+                || y >= record.y as f64 + h
             {
+                continue;
+            }
+            // Janela: clique na margem de sombra CSD (fora
+            // do quadro) não é do cliente.
+            if let Some(window_id) = item.window_id {
+                if let Some(window) = borrowed.windows().get(window_id) {
+                    let (gx, gy, gw, gh) = window.geometry;
+                    if x < gx as f64
+                        || x >= (gx + gw) as f64
+                        || y < gy as f64
+                        || y >= (gy + gh) as f64
+                    {
+                        continue;
+                    }
+                }
+            }
+            // Região de entrada declarada (dock flutuante:
+            // só a pílula recebe clique, o resto atravessa).
+            let in_region = with_states(&item.surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                match &attrs.current().input_region {
+                    Some(region) => region
+                        .contains(((x - record.x as f64) as i32, (y - record.y as f64) as i32)),
+                    None => true,
+                }
+            });
+            if in_region {
                 return Some((
                     item.surface,
                     Point::from((record.x as f64, record.y as f64)),
@@ -4126,12 +4304,12 @@ mod tests {
             plan.len()
         );
         // O pai é o primeiro (fundo), na geometria flutuante
-        // inicial centralizada (360, 207); a subsuperfície
-        // fica acima dele, em pai + (10, 20) = (370, 227).
+        // inicial centralizada (384, 242); a subsuperfície
+        // fica acima dele, em pai + (10, 20) = (394, 262).
         let sub_item = &plan[1];
         assert!(
-            (sub_item.location.x - 370.0).abs() < 0.01
-                && (sub_item.location.y - 227.0).abs() < 0.01,
+            (sub_item.location.x - 394.0).abs() < 0.01
+                && (sub_item.location.y - 262.0).abs() < 0.01,
             "a subsuperfície não está em pai + deslocamento: {:?}",
             sub_item.location
         );
@@ -4150,7 +4328,7 @@ mod tests {
             "papel errado: {:?}",
             record.role
         );
-        assert_eq!((record.x, record.y), (370, 227));
+        assert_eq!((record.x, record.y), (394, 262));
     }
 
     #[test]
@@ -4343,7 +4521,7 @@ mod tests {
         // manda `motion` quando o foco se mantém); o segundo
         // gera o `motion`. Botão esquerdo; roda para cima
         // (vertical -3).
-        h.state.send_pointer_motion(460.0, 257.0);
+        h.state.send_pointer_motion(484.0, 292.0);
         h.pump_n(3);
         assert!(
             h.client
@@ -4354,7 +4532,7 @@ mod tests {
             "sem enter do ponteiro: {:?}",
             h.client.client().pointer_enters
         );
-        h.state.send_pointer_motion(480.0, 267.0);
+        h.state.send_pointer_motion(504.0, 302.0);
         h.pump_n(3);
         assert!(
             h.client
@@ -5560,7 +5738,7 @@ mod tests {
         // cliente B (outro cliente; A foi trazida para a
         // frente ao focar, então o ponto precisa estar fora
         // de A): dispensa o popup.
-        h.state.send_pointer_motion(1170.0, 820.0);
+        h.state.send_pointer_motion(1195.0, 855.0);
         h.state.send_pointer_button(BTN_LEFT, PressState::Pressed);
         h.state.send_pointer_button(BTN_LEFT, PressState::Released);
         h.pump_n(3);
@@ -6352,7 +6530,7 @@ mod tests {
             .bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()>("zwlr_layer_shell_v1", ());
         let qh = h.client.queue_handle();
         // Toplevel 800x600 (geometria flutuante inicial
-        // centralizada na área útil: (360, 207)).
+        // centralizada na área útil: (384, 242)).
         let surface = compositor.create_surface(&qh, ());
         let xdg_surface = xdg.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
@@ -6386,7 +6564,7 @@ mod tests {
         // O toplevel fica abaixo do painel (Top).
         assert!(same_surface(&plan[0].surface, &surface));
         assert!(same_surface(&plan[1].surface, &panel_surface));
-        assert_eq!((plan[0].location.x, plan[0].location.y), (360.0, 207.0));
+        assert_eq!((plan[0].location.x, plan[0].location.y), (384.0, 242.0));
         assert_eq!((plan[1].location.x, plan[1].location.y), (0.0, 0.0));
         // Hit-test: no painel (y < 32), a superfície é o painel;
         // abaixo dele, o toplevel.

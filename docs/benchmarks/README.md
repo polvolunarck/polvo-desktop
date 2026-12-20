@@ -7,6 +7,9 @@ Resultados existentes:
   do backend por software, medidos com
   `cargo run --release -p polvo-renderer-software --example bench`.
   Nenhum número de GPU existe ainda (ver o próprio documento).
+- **Etapa visual** (ADR 0053):
+  `docs/benchmarks/visual.md` — antes/depois do tema do
+  mockup no mesmo harness de software.
 - **Fase 8** (otimização e estabilidade):
   `docs/benchmarks/fase8.md` — antes/depois da Fase 3, cache de
   sombra, sessão longa simulada, startup dos binários e

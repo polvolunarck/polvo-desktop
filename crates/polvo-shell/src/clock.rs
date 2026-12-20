@@ -48,6 +48,18 @@ impl LocalTime {
         )
     }
 
+    /// "dom 20 dez  08:52" — o formato do painel no mockup
+    /// (dia da semana, dia, mês, dois espaços, hora).
+    pub fn format_panel(&self) -> String {
+        format!(
+            "{} {} {}  {}",
+            WEEKDAYS[self.weekday as usize % 7],
+            self.day,
+            MONTHS[(self.month.saturating_sub(1)) as usize % 12],
+            self.format_time()
+        )
+    }
+
     /// "ter, 08 dez 18:42".
     pub fn format_datetime(&self) -> String {
         format!("{} {}", self.format_date(), self.format_time())
@@ -350,6 +362,7 @@ mod tests {
         assert_eq!(t.format_time(), "18:42");
         assert_eq!(t.format_date(), "ter, 08 dez");
         assert_eq!(t.format_datetime(), "ter, 08 dez 18:42");
+        assert_eq!(t.format_panel(), "ter 8 dez  18:42");
     }
 
     #[test]

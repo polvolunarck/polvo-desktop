@@ -35,7 +35,6 @@ fn usage() -> &'static str {
      set accent teal|purple|orange|blue\n\
      set animations on|off\n\
      set panel-height <px>         1–128\n\
-     set dock-size <px>            32–128\n\
      set show-seconds on|off\n\
      favorites list                lista os favoritos do dock\n\
      favorites add <id>            adiciona um app (.desktop) aos favoritos\n\
@@ -131,7 +130,6 @@ fn cmd_show() -> i32 {
     println!("destaque: {}", cfg.accent);
     println!("animações: {}", if cfg.animations { "sim" } else { "não" });
     println!("altura do painel: {}px", cfg.panel_height);
-    println!("tamanho do dock: {}px", cfg.dock_size);
     println!(
         "segundos no relógio: {}",
         if cfg.show_seconds { "sim" } else { "não" }
@@ -299,16 +297,6 @@ fn cmd_set(args: &[String]) -> i32 {
                 return 1;
             }
         },
-        "dock-size" => match value.parse::<u32>() {
-            Ok(v) => {
-                cfg.dock_size = v;
-                true
-            }
-            Err(_) => {
-                eprintln!("polvo-settings: tamanho inválido '{value}'");
-                return 1;
-            }
-        },
         "show-seconds" => match parse_on_off(value) {
             Some(v) => {
                 cfg.show_seconds = v;
@@ -334,7 +322,7 @@ fn cmd_set(args: &[String]) -> i32 {
     let code = save_config(&cfg);
     if code == 0 {
         println!("{key} = {value}");
-        if matches!(key, "panel-height" | "dock-size") {
+        if key == "panel-height" {
             println!("(aplica ao reiniciar o shell)");
         }
     }
@@ -631,8 +619,8 @@ mod tests {
         let saved = std::fs::read_to_string(dir.join(".config/polvo/config.toml")).unwrap();
         assert!(saved.contains("theme = \"light\""));
         assert_eq!(run(&args(&["set", "theme", "rosa"])), 1);
-        assert_eq!(run(&args(&["set", "dock-size", "16"])), 1);
-        assert_eq!(run(&args(&["set", "dock-size", "48"])), 0);
+        // dock-size saiu com o tema visual (ADR 0053).
+        assert_eq!(run(&args(&["set", "dock-size", "48"])), 2);
         assert_eq!(run(&args(&["set", "accent", "purple"])), 0);
         assert_eq!(run(&args(&["set", "chave-inexistente", "x"])), 2);
         assert_eq!(run(&args(&["show"])), 0);

@@ -10,7 +10,9 @@
 pub mod clock;
 pub mod dock;
 pub mod grid;
+pub mod icons;
 pub mod keys;
+pub mod metrics;
 pub mod notifications;
 pub mod overview;
 pub mod panel;

@@ -758,8 +758,8 @@ impl ServerState {
     }
 
     /// Elementos da trava para uma saída (frente→fundo):
-    /// relógio/campo sobre preto, ou a superfície do cliente
-    /// de protocolo sobre preto. Só chamado travado.
+    /// relógio/campo sobre o fundo preto, ou a
+    /// superfície do cliente de protocolo sobre ele. Só chamado travado.
     pub(crate) fn push_lock_elements(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -822,7 +822,8 @@ impl ServerState {
             None => return,
         }
 
-        // Fundo: preto sólido na saída inteira.
+        // Fundo: preto sólido (pedido do usuário), sem o
+        // gradiente do papel de parede.
         let render = self
             .lock
             .renders
@@ -835,7 +836,7 @@ impl ServerState {
             });
         render
             .bg
-            .update((logical_w, logical_h), [0.0, 0.0, 0.0, 1.0]);
+            .update((logical_w, logical_h), crate::visual::LOCK_BG);
         elements.push(PolvoRenderElement::Solid(
             SolidColorRenderElement::from_buffer(
                 &render.bg,
@@ -953,20 +954,48 @@ fn paint_clock(
     key: RenderKey,
 ) -> (MemoryRenderBuffer, (i32, i32, i32, i32)) {
     let ss = supersample as f32;
-    // Largura do par na fonte real, a 100px.
-    let pair_at_100 = engine.layout_styled("88", 100.0, 900, family, None).width;
-    let layout = clock_layout(logical_w as f32, logical_h as f32, pair_at_100);
-    let font_size = layout.font_size * ss;
-
     let pairs = [
         (format!("{hour:02}"), colors::WARM),
         (format!("{minute:02}"), colors::WARM),
         (format!("{second:02}"), colors::SECONDS),
     ];
-    let pair_layouts: Vec<_> = pairs
+    // Larguras REAIS dos três pares na fonte, a 100px —
+    // medir só "88" cortava o relógio quando um par real
+    // era mais largo que ele (defeito "7:19:5" da VM).
+    let widths_at_100: Vec<f32> = pairs
         .iter()
-        .map(|(text, _)| engine.layout_styled(text, font_size, 900, family, None))
+        .map(|(text, _)| engine.layout_styled(text, 100.0, 900, family, None).width)
         .collect();
+    let mean_pair_at_100 = widths_at_100.iter().sum::<f32>() / 3.0;
+    let mut layout = clock_layout(logical_w as f32, logical_h as f32, mean_pair_at_100);
+    let mut pair_layouts: Vec<_> = pairs
+        .iter()
+        .map(|(text, _)| engine.layout_styled(text, layout.font_size * ss, 900, family, None))
+        .collect();
+    // Total real no tamanho final; se passar de 92% da
+    // largura, encolhe a fonte na proporção e remede.
+    let real_total = |layout: &ClockLayout,
+                      pair_layouts: &[std::rc::Rc<polvo_text::TextLayout>]| {
+        pair_layouts.iter().map(|l| l.width).sum::<f32>() / ss
+            + 2.0 * layout.colon_width
+            + 4.0 * layout.gap
+    };
+    let mut total_width = real_total(&layout, &pair_layouts);
+    let max_total = logical_w as f32 * 0.92;
+    if total_width > max_total && total_width > 0.0 {
+        let factor = max_total / total_width;
+        layout.font_size *= factor;
+        layout.total_width *= factor;
+        layout.pair_width *= factor;
+        layout.colon_width *= factor;
+        layout.gap *= factor;
+        pair_layouts = pairs
+            .iter()
+            .map(|(text, _)| engine.layout_styled(text, layout.font_size * ss, 900, family, None))
+            .collect();
+        total_width = real_total(&layout, &pair_layouts).min(max_total);
+    }
+    layout.total_width = total_width;
     // Altura de caixa (cap height) medida dos glifos.
     let cap_h = pair_layouts
         .iter()
@@ -986,7 +1015,7 @@ fn paint_clock(
     let field_h = 54.0 * field_factor;
     let field_cy = logical_h as f32 * 0.62;
 
-    let pad = 8.0;
+    let pad = 16.0;
     let rect_x = ((logical_w as f32 - layout.total_width) / 2.0 - pad).floor() as i32;
     let clock_top = clock_cy - cap_h / ss / 2.0;
     let rect_y = (clock_top - pad).floor() as i32;
@@ -1032,7 +1061,7 @@ fn paint_clock(
                         *color,
                     );
                 }
-                x += layout.pair_width * ss;
+                x += pair.width;
                 if index < 2 {
                     x += layout.gap * ss;
                     // Dois-pontos: pares de quadradinhos coral.

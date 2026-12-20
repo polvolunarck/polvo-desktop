@@ -600,20 +600,20 @@ mod tests {
         let a = make_window(&mut h, "org.example.Deco", true);
         // Sem pedir modo: SSD (2) é o padrão negociado.
         assert_eq!(h.client.client().decoration_modes.last(), Some(&2));
-        // Quadro externo = conteúdo 800×600 + barra de 32;
-        // o configure pediu o conteúdo (1200×666 do quadro
-        // inicial 1200×698) e a superfície fica abaixo da
+        // Quadro externo = conteúdo 800×600 + barra de 44;
+        // o configure pediu o conteúdo (1152×584 do quadro
+        // inicial 1152×628) e a superfície fica abaixo da
         // barra.
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 632));
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 644));
         assert_eq!(
             h.client.client().toplevel_configures.last(),
-            Some(&(1200, 666))
+            Some(&(1152, 584))
         );
         let surface_id = h.surface_id_for_app("org.example.Deco").unwrap();
-        assert_eq!(h.state.surface_position(surface_id), Some((360, 239)));
+        assert_eq!(h.state.surface_position(surface_id), Some((384, 286)));
         // O clique na barra não chega ao cliente.
         let buttons_before = h.client.client().pointer_buttons.len();
-        click(&mut h, 500.0, 223.0);
+        click(&mut h, 500.0, 264.0);
         assert_eq!(h.client.client().pointer_buttons.len(), buttons_before);
         // Pedir CSD é respeitado: modo 1, configure com o
         // quadro inteiro e conteúdo no topo do quadro.
@@ -621,12 +621,12 @@ mod tests {
         decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
         h.pump_n(3);
         assert_eq!(h.client.client().decoration_modes.last(), Some(&1));
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 632));
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 644));
         assert_eq!(
             h.client.client().toplevel_configures.last(),
-            Some(&(800, 632))
+            Some(&(800, 644))
         );
-        assert_eq!(h.state.surface_position(surface_id), Some((360, 207)));
+        assert_eq!(h.state.surface_position(surface_id), Some((384, 242)));
         // unset_mode volta ao padrão SSD.
         decoration.unset_mode();
         h.pump_n(3);
@@ -635,37 +635,35 @@ mod tests {
             h.client.client().toplevel_configures.last(),
             Some(&(800, 600))
         );
-        assert_eq!(h.state.surface_position(surface_id), Some((360, 239)));
+        assert_eq!(h.state.surface_position(surface_id), Some((384, 286)));
     }
 
     #[test]
-    fn ssd_buttons_maximize_minimize_and_close() {
+    fn ssd_only_close_button() {
         let mut h = Harness::new();
         h.pump_n(3);
         let _seat = bind_seat(&mut h);
         let a = make_window(&mut h, "org.example.Buttons", true);
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 632));
-        // Maximizar pelo botão (centro do botão do meio).
-        click(&mut h, 1094.0, 223.0);
-        assert_eq!(placement(&h, a.id), Placement::Maximized);
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 644));
+        // Onde ficavam minimizar/maximizar agora é barra:
+        // clicar não maximiza nem minimiza.
+        click(&mut h, 1094.0, 264.0);
+        assert_eq!(placement(&h, a.id), Placement::Floating);
+        assert_eq!(h.state.render_plan("HDMI-A-1").len(), 1);
+        // Maximizar segue pelo caminho interno/teclado e o
+        // conteúdo maximizado desconta a barra de 44.
+        h.state.set_window_placement(a.id, Placement::Maximized);
+        h.pump_n(2);
         assert_eq!(geometry(&h, a.id), (0, 32, 1920, 1048));
-        // Conteúdo maximizado desconta a barra.
         assert_eq!(
             h.client.client().toplevel_configures.last(),
-            Some(&(1920, 1016))
+            Some(&(1920, 1004))
         );
-        // O mesmo botão (agora restaurar) volta ao flutuante.
-        click(&mut h, 1854.0, 48.0);
-        assert_eq!(placement(&h, a.id), Placement::Floating);
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 632));
-        // Minimizar pelo botão: some do plano de render.
-        click(&mut h, 1050.0, 223.0);
-        assert!(h.state.render_plan("HDMI-A-1").is_empty());
-        h.state.restore_window(a.id);
+        h.state.set_window_placement(a.id, Placement::Floating);
         h.pump_n(2);
-        assert_eq!(h.state.render_plan("HDMI-A-1").len(), 1);
-        // Fechar pelo botão pede o fecho ao cliente.
-        click(&mut h, 1138.0, 223.0);
+        // Fechar pelo círculo pede o fecho ao cliente.
+        let (cx, cy) = crate::decoration::close_center(geometry(&h, a.id));
+        click(&mut h, cx as f64, cy as f64);
         assert_eq!(h.client.client().toplevel_closes, 1);
     }
 
@@ -676,14 +674,14 @@ mod tests {
         let _seat = bind_seat(&mut h);
         let a = make_window(&mut h, "org.example.DragBar", true);
         // Arrastar pela barra move a janela.
-        move_pointer(&mut h, 500.0, 223.0);
+        move_pointer(&mut h, 524.0, 264.0);
         press(&mut h);
-        move_pointer(&mut h, 600.0, 323.0);
-        assert_eq!(geometry(&h, a.id), (460, 307, 800, 632));
+        move_pointer(&mut h, 624.0, 364.0);
+        assert_eq!(geometry(&h, a.id), (484, 342, 800, 644));
         release(&mut h);
         assert_eq!(placement(&h, a.id), Placement::Floating);
         // Arrastar até a borda esquerda encaixa (snap).
-        move_pointer(&mut h, 600.0, 323.0);
+        move_pointer(&mut h, 624.0, 364.0);
         press(&mut h);
         move_pointer(&mut h, 0.0, 400.0);
         release(&mut h);
@@ -705,13 +703,13 @@ mod tests {
         h.pump_n(3);
         let _seat = bind_seat(&mut h);
         let a = make_window(&mut h, "org.example.Border", true);
-        // Borda direita do quadro (x=360+800): arrastar
+        // Borda direita do quadro (x=384+800): arrastar
         // +100 redimensiona e reconfigura o conteúdo.
-        move_pointer(&mut h, 1158.0, 500.0);
+        move_pointer(&mut h, 1182.0, 500.0);
         press(&mut h);
-        move_pointer(&mut h, 1258.0, 500.0);
+        move_pointer(&mut h, 1282.0, 500.0);
         release(&mut h);
-        assert_eq!(geometry(&h, a.id), (360, 207, 900, 632));
+        assert_eq!(geometry(&h, a.id), (384, 242, 900, 644));
         assert_eq!(
             h.client.client().toplevel_configures.last(),
             Some(&(900, 600))
@@ -757,7 +755,7 @@ mod tests {
         h.pump_n(3);
         let _seat = bind_seat(&mut h);
         let a = make_window(&mut h, "org.example.Viewport", false);
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 600));
         // Cliente fractional: buffer 600×450 (1.5x) com
         // destino lógico 400×300 via viewporter.
         let viewporter = h
@@ -772,7 +770,7 @@ mod tests {
         a.surface.commit();
         h.pump_n(4);
         // O modelo guarda o tamanho lógico, não o do buffer.
-        assert_eq!(geometry(&h, a.id), (360, 207, 400, 300));
+        assert_eq!(geometry(&h, a.id), (384, 242, 400, 300));
         let surface_id = h.surface_id_for_app("org.example.Viewport").unwrap();
         let record = h
             .state
@@ -794,7 +792,7 @@ mod tests {
         a.surface.attach(Some(&buffer2), 0, 0);
         a.surface.commit();
         h.pump_n(4);
-        assert_eq!(geometry(&h, a.id), (360, 207, 400, 300));
+        assert_eq!(geometry(&h, a.id), (384, 242, 400, 300));
     }
 
     #[test]

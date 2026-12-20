@@ -29,10 +29,9 @@ pub struct Config {
     pub favorites: Vec<String>,
     /// Mostra os segundos no relógio do painel (Fase 6).
     pub show_seconds: bool,
-    /// Altura do dock, em px lógicos (Fase 6; 32–128).
-    pub dock_size: u32,
-    /// Cor de destaque: "teal" (padrão), "purple", "orange" ou
-    /// "blue" (Fase 6; o shell lê via `Theme::from_config`).
+    /// Cor de destaque: "blue" (padrão, o azul do tema),
+    /// "teal", "purple" ou "orange" (o shell lê via
+    /// `Theme::from_config`).
     pub accent: String,
     /// Atalhos de teclado do compositor próprio (seção
     /// `[shortcuts]`; o compositor lê via `ShortcutMap`).
@@ -145,8 +144,7 @@ impl Default for Config {
             panel_height: 32,
             favorites: Vec::new(),
             show_seconds: false,
-            dock_size: 64,
-            accent: "teal".to_string(),
+            accent: "blue".to_string(),
             shortcuts: ShortcutsConfig::default(),
             lock: LockConfig::default(),
         }
@@ -235,12 +233,6 @@ impl Config {
             return Err(Error::Config(format!(
                 "panel_height fora do intervalo: {}",
                 self.panel_height
-            )));
-        }
-        if self.dock_size < 32 || self.dock_size > 128 {
-            return Err(Error::Config(format!(
-                "dock_size fora do intervalo (32–128): {}",
-                self.dock_size
             )));
         }
         if self.shortcuts.exit.iter().any(|e| e.trim().is_empty()) {
@@ -348,34 +340,28 @@ mod tests {
     fn new_fields_have_defaults_and_validate() {
         let cfg = Config::from_str("").unwrap();
         assert!(!cfg.show_seconds);
-        assert_eq!(cfg.dock_size, 64);
-        assert_eq!(cfg.accent, "teal");
+        assert_eq!(cfg.accent, "blue");
         cfg.validate().unwrap();
-        let cfg =
-            Config::from_str("show_seconds = true\ndock_size = 48\naccent = \"purple\"\n").unwrap();
+        let cfg = Config::from_str("show_seconds = true\naccent = \"purple\"\n").unwrap();
         assert!(cfg.show_seconds);
-        assert_eq!(cfg.dock_size, 48);
         assert_eq!(cfg.accent, "purple");
         cfg.validate().unwrap();
     }
 
     #[test]
-    fn invalid_dock_size_and_accent_are_errors() {
-        let cfg = Config {
-            dock_size: 16,
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_err());
-        let cfg = Config {
-            dock_size: 200,
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_err());
+    fn invalid_accent_is_an_error() {
         let cfg = Config {
             accent: "rosa".to_string(),
-            ..Default::default()
+            ..Config::default()
         };
         assert!(cfg.validate().is_err());
+        // Campo antigo removido (dock_size) é ignorado, não erro:
+        // config de versão anterior continua carregando.
+        assert!(Config::from_str(
+            "dock_size = 48
+"
+        )
+        .is_ok());
     }
 
     #[test]

@@ -21,8 +21,8 @@ use polvo_core::{Error, Result};
 use wayland_client::{
     backend::ReadEventsGuard,
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
@@ -822,6 +822,18 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for WaylandState {
     }
 }
 
+impl Dispatch<wl_region::WlRegion, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _: &wl_region::WlRegion,
+        _: wl_region::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<wl_shm_pool::WlShmPool, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -1099,6 +1111,31 @@ impl Client {
         // O `configure` inicial chega aqui (e é confirmado no handler).
         self.roundtrip()?;
         Ok(())
+    }
+
+    /// Define a região de entrada da superfície (px lógicos):
+    /// só esse retângulo recebe ponteiro; o resto atravessa
+    /// para a janela embaixo. `None` volta à superfície
+    /// inteira. É o que faz o dock flutuante não roubar clique
+    /// da faixa transparente ao redor da pílula.
+    pub fn set_input_region(&mut self, rect: Option<(i32, i32, i32, i32)>) {
+        let (Some(surface), Some(compositor)) =
+            (self.surface.clone(), self.state.compositor.clone())
+        else {
+            return;
+        };
+        let qh = self.queue.handle();
+        match rect {
+            Some((x, y, w, h)) => {
+                let region = compositor.create_region(&qh, ());
+                region.add(x, y, w, h);
+                surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+            None => surface.set_input_region(None),
+        }
+        surface.commit();
+        let _ = self.conn.flush();
     }
 
     /// Destrói a layer-surface e a superfície, se existirem.

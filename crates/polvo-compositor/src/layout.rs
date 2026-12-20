@@ -88,9 +88,9 @@ pub fn work_area(output_size: (i32, i32), panel_height: i32) -> Rect {
 }
 
 /// Geometria inicial de uma janela flutuante nova: cerca de
-/// 2/3 da área útil, com teto (1200×800 — janela maior que
-/// isso em monitor grande é desperdício, o GNOME também não
-/// abre ocupando tudo), centralizada, com cascata de 24 px
+/// 60%×60% da área útil (mockup visual), com teto
+/// (1200×800 — janela maior que isso em monitor grande é
+/// desperdício), centralizada, com cascata de 24 px
 /// por janela já aberta no workspace para a nova não nascer
 /// exatamente em cima da anterior. Nunca sai da área útil.
 pub fn initial_geometry(work: Rect, cascade: usize) -> Rect {
@@ -98,8 +98,8 @@ pub fn initial_geometry(work: Rect, cascade: usize) -> Rect {
     if ww <= 0 || wh <= 0 {
         return (0, 0, 0, 0);
     }
-    let w = (ww * 2 / 3).clamp(320.min(ww), 1200).min(ww);
-    let h = (wh * 2 / 3).clamp(240.min(wh), 800).min(wh);
+    let w = (ww * 3 / 5).clamp(320.min(ww), 1200).min(ww);
+    let h = (wh * 3 / 5).clamp(240.min(wh), 800).min(wh);
     let offset = (cascade % 8) as i32 * 24;
     let x = (wx + (ww - w) / 2 + offset).min(wx + ww - w).max(wx);
     let y = (wy + (wh - h) / 2 + offset).min(wy + wh - h).max(wy);
@@ -305,10 +305,10 @@ mod tests {
     #[test]
     fn initial_window_is_floating_centered_and_cascades() {
         let first = initial_geometry(work(), 0);
-        // 2/3 da área útil com teto 1200×800, centralizada.
-        assert_eq!(first, (360, 207, 1200, 698));
+        // 60%×60% da área útil com teto 1200×800, centralizada.
+        assert_eq!(first, (384, 242, 1152, 628));
         let second = initial_geometry(work(), 1);
-        assert_eq!(second, (384, 231, 1200, 698));
+        assert_eq!(second, (408, 266, 1152, 628));
         // Cascata nunca sai da área útil.
         let eighth = initial_geometry(work(), 7);
         assert!(eighth.0 + eighth.2 <= 1920 && eighth.1 + eighth.3 <= 1080);

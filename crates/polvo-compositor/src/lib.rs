@@ -43,6 +43,7 @@ pub mod shortcuts;
 pub mod surface;
 #[cfg(test)]
 mod test_client;
+pub mod visual;
 pub mod vt;
 pub mod window;
 pub mod window_ops;

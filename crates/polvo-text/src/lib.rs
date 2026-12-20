@@ -13,6 +13,14 @@
 //! — o chamador decide (o software continua sem texto; o shell
 //! registra e segue com formas).
 //!
+//! Tipografia do tema: Inter 400/500/600 em subset latino
+//! embutido (`assets/Inter-*.ttf.b64`, ~45 KB por peso, OFL 1.1 —
+//! ver `assets/fonts/make-inter-subset.py`). O motor carrega as
+//! três faces ao nascer e prefere "Inter" como família padrão;
+//! sem ela (bytes inválidos), cai para a sans do sistema. Glifo
+//! fora do subset (emoji, CJK) vem do fallback do cosmic-text
+//! para as fontes do sistema.
+//!
 //! Cache: o layout de cada `(texto, tamanho, peso, largura máx.)` é
 //! guardado (cap 256 entradas; ao estourar, limpa tudo — simples e
 //! sem vazamento). Os bitmaps de glifo vivem no `SwashCache` interno
@@ -98,6 +106,8 @@ type LayoutCacheEntry = (String, u32, u16, u32, u64, Rc<TextLayout>);
 pub struct TextEngine {
     font_system: FontSystem,
     swash: SwashCache,
+    /// Inter embutida presente (família padrão do tema).
+    has_inter: bool,
     /// Cache de layout indexado por hash de
     /// `(texto, tamanho, peso, largura máx., família)`. A chave é um
     /// hash (sem alocar `String` por chamada — o caminho quente do
@@ -107,22 +117,69 @@ pub struct TextEngine {
     layout_cache: HashMap<u64, LayoutCacheEntry>,
 }
 
+/// Subsets da Inter embutidos (b64 versionado; decodificado uma
+/// vez ao criar o motor — nunca por quadro).
+const INTER_B64: [&str; 3] = [
+    include_str!("../assets/Inter-Regular.ttf.b64"),
+    include_str!("../assets/Inter-Medium.ttf.b64"),
+    include_str!("../assets/Inter-SemiBold.ttf.b64"),
+];
+
+/// Decodificador base64 mínimo (alfabeto padrão, ignora espaço).
+fn decode_base64(text: &str) -> Vec<u8> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for byte in text.bytes() {
+        let Some(v) = value(byte) else { continue };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
 impl TextEngine {
-    /// Carrega as fontes do sistema. Falha se nenhuma fonte for
-    /// encontrada (ex.: sistema sem `fonts-*`).
+    /// Carrega as fontes do sistema + a Inter embutida do tema.
+    /// Falha se nenhuma fonte for encontrada (ex.: sistema sem
+    /// `fonts-*` e subset inválido).
     pub fn new() -> Result<Self> {
-        let font_system = FontSystem::new();
+        let mut font_system = FontSystem::new();
+        for encoded in INTER_B64 {
+            font_system.db_mut().load_font_data(decode_base64(encoded));
+        }
         let count = font_system.db().faces().count();
         if count == 0 {
             return Err(Error::Renderer(
-                "nenhuma fonte do sistema encontrada (instale fonts-dejavu ou similar)".to_string(),
+                "nenhuma fonte encontrada (instale fonts-dejavu ou similar)".to_string(),
             ));
         }
-        Ok(Self {
+        let mut engine = Self {
             font_system,
             swash: SwashCache::new(),
+            has_inter: false,
             layout_cache: HashMap::new(),
-        })
+        };
+        engine.has_inter = engine.has_family("Inter");
+        Ok(engine)
+    }
+
+    /// A Inter embutida carregou? (senão, sans do sistema)
+    pub fn has_inter(&self) -> bool {
+        self.has_inter
     }
 
     /// Quantas faces de fonte o sistema de fontes conhece.
@@ -167,10 +224,15 @@ impl TextEngine {
     /// Mede uma linha de texto: `(largura, altura da linha)` em px.
     /// `weight_bold` seleciona a variante negrito da família sans.
     pub fn measure(&mut self, text: &str, size_px: f32, weight_bold: bool) -> (f32, f32) {
+        self.measure_styled(text, size_px, if weight_bold { 600 } else { 400 })
+    }
+
+    /// Mede com peso numérico (400/500/600 do tema).
+    pub fn measure_styled(&mut self, text: &str, size_px: f32, weight: u16) -> (f32, f32) {
         if text.is_empty() || size_px <= 0.0 {
             return (0.0, 0.0);
         }
-        let layout = self.layout(text, size_px, weight_bold, None);
+        let layout = self.layout_styled(text, size_px, weight, None, None);
         (layout.width, layout.height)
     }
 
@@ -184,7 +246,7 @@ impl TextEngine {
         weight_bold: bool,
         max_width: Option<f32>,
     ) -> Rc<TextLayout> {
-        let weight = if weight_bold { 700 } else { 400 };
+        let weight = if weight_bold { 600 } else { 400 };
         self.layout_styled(text, size_px, weight, None, max_width)
     }
 
@@ -262,6 +324,9 @@ impl TextEngine {
         let mut attrs = Attrs::new();
         attrs.family = match family {
             Some(name) => Family::Name(name),
+            // Família padrão do tema: Inter embutida; sem ela,
+            // a sans do sistema (fallback honesto).
+            None if self.has_inter => Family::Name("Inter"),
             None => Family::SansSerif,
         };
         attrs.weight = Weight(weight);
@@ -354,6 +419,22 @@ mod tests {
 
     fn engine() -> TextEngine {
         TextEngine::new().expect("fonte do sistema (DejaVu) presente neste host")
+    }
+
+    #[test]
+    fn embedded_inter_loads_with_three_weights() {
+        let mut e = engine();
+        assert!(e.has_inter(), "subset da Inter não carregou");
+        // Pesos 400/500/600 medem (e o 600 é mais largo que o 400
+        // no mesmo texto — faces distintas de verdade).
+        let (w400, _) = e.measure_styled("Atividades", 13.0, 400);
+        let (w500, _) = e.measure_styled("Atividades", 13.0, 500);
+        let (w600, _) = e.measure_styled("Atividades", 13.0, 600);
+        assert!(w400 > 0.0 && w500 > 0.0 && w600 > 0.0);
+        assert!(w600 >= w400, "600 ({w600}) deveria ser >= 400 ({w400})");
+        // Acento do subset latino desenha.
+        let layout = e.layout_styled("Configurações · çãõ", 14.0, 500, None, None);
+        assert!(!layout.glyphs.is_empty());
     }
 
     #[test]

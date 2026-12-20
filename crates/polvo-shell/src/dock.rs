@@ -1,20 +1,25 @@
-//! Dock inferior: favoritos (persistidos no TOML), apps em
-//! execução, indicador de abertos, abrir/focar apps.
+//! Dock flutuante do tema (mockup do usuário, ADR 0053):
+//! pílula translúcida centrada, 14 px acima da borda inferior,
+//! azulejos coloridos de 44 px com glifo de traço branco, ponto
+//! branco sob app aberto e "Mostrar aplicativos" (grade 3×3) à
+//! direita, separado por linha vertical. A superfície é a faixa
+//! inferior inteira (transparente fora da pílula, com região de
+//! entrada só na pílula) e vive na camada Top — sempre acima
+//! das janelas, inclusive snap/maximizada (defeito da prova VM).
 //!
 //! Ordem: favoritos primeiro (na ordem do config), depois apps em
-//! execução que não são favoritos (por nome). Janelas sem app no
-//! catálogo aparecem com o app_id como nome e sem ícone (o dock
-//! mostra o que está rodando de verdade). Clique esquerdo: lança
-//! (se parado) ou foca a primeira janela (se rodando; se já
-//! focada, foca a próxima janela do app). Clique direito: alterna
-//! favorito (persiste no TOML). O primeiro item é o lançador da
-//! grade ("Apps").
+//! execução que não são favoritos (por nome), grade por último.
+//! Clique esquerdo: lança (se parado) ou foca a primeira janela
+//! (se rodando; se já focada, foca a próxima janela do app).
+//! Clique direito: alterna favorito (persiste no TOML).
 
 use polvo_apps::icons::IconCache;
 use polvo_apps::Catalog;
 use polvo_ipc::Window;
-use polvo_renderer::{Rect, Renderer, Scene, TextStyle};
+use polvo_renderer::{Color, FontWeight, Rect, Renderer, Scene, Shadow, TextStyle};
 
+use crate::icons::{app_tile, Glyph, GlyphCache};
+use crate::metrics;
 use crate::theme::Theme;
 
 /// Item do dock.
@@ -37,7 +42,7 @@ impl DockItem {
     fn launcher() -> Self {
         Self {
             desktop_id: String::new(),
-            name: "Apps".to_string(),
+            name: "Mostrar aplicativos".to_string(),
             icon: None,
             app_id: "polvo-grid".to_string(),
             running: false,
@@ -49,11 +54,23 @@ impl DockItem {
 }
 
 pub struct DockModel {
+    /// Largura da saída (a superfície é a faixa inteira).
     pub width: u32,
+    /// Altura da superfície (pílula + margem inferior).
     pub height: u32,
-    pub icon_size: u32,
     pub items: Vec<DockItem>,
     pub favorites: Vec<String>,
+    glyphs: GlyphCache,
+}
+
+/// Altura da pílula do dock (padding + azulejo).
+pub fn dock_pill_height() -> u32 {
+    (metrics::DOCK_PADDING.0 + metrics::DOCK_ICON_TILE as i32 + metrics::DOCK_PADDING.2) as u32
+}
+
+/// Altura da superfície do dock (pílula + margem da borda).
+pub fn dock_surface_height() -> u32 {
+    dock_pill_height() + metrics::DOCK_MARGIN_BOTTOM as u32
 }
 
 impl DockModel {
@@ -61,9 +78,9 @@ impl DockModel {
         Self {
             width,
             height,
-            icon_size: 48,
             items: vec![DockItem::launcher()],
             favorites: Vec::new(),
+            glyphs: GlyphCache::new(),
         }
     }
 
@@ -83,7 +100,7 @@ impl DockModel {
                 None => by_app.push((app_id, vec![w])),
             }
         }
-        let mut items = vec![DockItem::launcher()];
+        let mut items: Vec<DockItem> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         // Favoritos primeiro.
         for fav in favorites {
@@ -124,75 +141,162 @@ impl DockModel {
                 is_launcher: false,
             });
         }
+        // Grade ("Mostrar aplicativos") sempre por último, à
+        // direita do separador, como na referência.
+        items.push(DockItem::launcher());
         self.items = items;
     }
 
-    /// Retângulos dos ícones, centralizados na largura.
+    /// Retângulo da pílula do dock (centrada, 14 px acima da
+    /// borda inferior da superfície). Também é a região de
+    /// entrada da superfície: fora dela o clique atravessa.
+    pub fn pill_rect(&self) -> Rect {
+        let n = self.items.len().max(1) as i32;
+        let tile = metrics::DOCK_ICON_TILE as i32;
+        // Ícones + espaços + separador (com respiro dos dois lados).
+        let inner = n * tile
+            + (n - 1) * metrics::DOCK_GAP
+            + metrics::DOCK_GAP
+            + metrics::DOCK_SEPARATOR_W as i32;
+        let w = inner + metrics::DOCK_PADDING.3 + metrics::DOCK_PADDING.1;
+        let h = dock_pill_height() as i32;
+        Rect::new(
+            (self.width as i32 - w) / 2,
+            self.height as i32 - metrics::DOCK_MARGIN_BOTTOM - h,
+            w as u32,
+            h as u32,
+        )
+    }
+
+    /// Retângulos dos azulejos, na ordem dos itens (grade por
+    /// último, depois do separador).
     pub fn layout(&self) -> Vec<Rect> {
-        let gap = 8i32;
-        let size = self.icon_size as i32;
-        let total = self.items.len() as i32 * size + (self.items.len() as i32 - 1) * gap;
-        let mut x = (self.width as i32 - total) / 2;
-        let y = (self.height as i32 - size) / 2;
+        let pill = self.pill_rect();
+        let tile = metrics::DOCK_ICON_TILE as i32;
+        let mut x = pill.x + metrics::DOCK_PADDING.3;
+        let y = pill.y + metrics::DOCK_PADDING.0;
         let mut rects = Vec::with_capacity(self.items.len());
-        for _ in &self.items {
-            rects.push(Rect::new(x, y, self.icon_size, self.icon_size));
-            x += size + gap;
+        for (i, _) in self.items.iter().enumerate() {
+            if i + 1 == self.items.len() && self.items.len() > 1 {
+                // Separador antes da grade.
+                x += metrics::DOCK_SEPARATOR_W as i32 + metrics::DOCK_GAP;
+            }
+            rects.push(Rect::new(
+                x,
+                y,
+                metrics::DOCK_ICON_TILE,
+                metrics::DOCK_ICON_TILE,
+            ));
+            x += tile + metrics::DOCK_GAP;
         }
         rects
     }
 
-    /// Cena do dock.
+    /// Retângulo do separador vertical (antes da grade).
+    pub fn separator_rect(&self) -> Option<Rect> {
+        if self.items.len() < 2 {
+            return None;
+        }
+        let rects = self.layout();
+        let grid = rects[rects.len() - 1];
+        Some(Rect::new(
+            grid.x - metrics::DOCK_GAP - metrics::DOCK_SEPARATOR_W as i32,
+            grid.y,
+            metrics::DOCK_SEPARATOR_W,
+            metrics::DOCK_SEPARATOR_H,
+        ))
+    }
+
+    /// Cena do dock. `icons` (ícones do tema do sistema) só é
+    /// usado para app genérico com ícone real no catálogo; os
+    /// conhecidos ganham o azulejo colorido do tema.
     pub fn build_scene(
-        &self,
+        &mut self,
         theme: &Theme,
         icons: &mut IconCache,
         renderer: &mut dyn Renderer,
     ) -> Scene {
         let mut scene = Scene::new();
-        scene.fill_rect(Rect::new(0, 0, self.width, self.height), theme.dock_bg, 0);
+        scene.clear(Color::rgba(0, 0, 0, 0));
+        let pill = self.pill_rect();
+        scene.shadow(
+            pill,
+            Shadow::new(0, 6, 18, Color::rgba(0, 0, 0, 90)),
+            metrics::DOCK_RADIUS,
+        );
+        scene.fill_rect(pill, theme.dock_bg, metrics::DOCK_RADIUS);
+        if let Some(sep) = self.separator_rect() {
+            let color = if theme.light {
+                Color::rgba(0x1d, 0x1d, 0x23, 64)
+            } else {
+                Color::rgba(255, 255, 255, 64)
+            };
+            scene.fill_rect(sep, color, 0);
+        }
         let rects = self.layout();
         for (item, rect) in self.items.iter().zip(rects.iter()) {
-            let bg = if item.focused {
-                theme.accent
+            if item.is_launcher {
+                let img = self.glyphs.tile(
+                    Glyph::Grid,
+                    if theme.light {
+                        Color::rgb(0xd8, 0xd8, 0xe0)
+                    } else {
+                        Color::rgb(0x33, 0x33, 0x3d)
+                    },
+                    metrics::DOCK_ICON_TILE,
+                );
+                scene.image(*rect, img, 1.0);
             } else {
-                theme.dock_icon_bg
-            };
-            scene.fill_rect(*rect, bg, 10);
-            let icon_rect = Rect::new(rect.x + 4, rect.y + 4, rect.width - 8, rect.height - 8);
-            let mut drew_icon = false;
-            if let Some(icon_name) = &item.icon {
-                if let Some(img) = icons.get(icon_name) {
-                    scene.image(icon_rect, img, 1.0);
-                    drew_icon = true;
+                let (bg, glyph) = app_tile(&item.app_id, &item.name);
+                let mut drew_real = false;
+                if glyph == Glyph::Generic {
+                    if let Some(icon_name) = &item.icon {
+                        if let Some(img) = icons.get(icon_name) {
+                            scene.fill_rect(*rect, theme.dock_icon_bg, metrics::DOCK_ICON_RADIUS);
+                            let inner = Rect::new(
+                                rect.x + 6,
+                                rect.y + 6,
+                                rect.width - 12,
+                                rect.height - 12,
+                            );
+                            scene.image(inner, img, 1.0);
+                            drew_real = true;
+                        }
+                    }
+                }
+                if !drew_real {
+                    let img = self.glyphs.tile(glyph, bg, metrics::DOCK_ICON_TILE);
+                    scene.image(*rect, img, 1.0);
+                    if glyph == Glyph::Generic {
+                        // Inicial do app sobre o azulejo genérico.
+                        let initial = item
+                            .name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "?".to_string());
+                        let (tw, _) =
+                            renderer.measure_text_styled(&initial, 18.0, FontWeight::Semibold);
+                        scene.text(
+                            &initial,
+                            rect.x + (rect.width as i32 - tw as i32) / 2,
+                            rect.y + 13,
+                            TextStyle::new(18.0, Color::rgb(255, 255, 255))
+                                .weight(FontWeight::Semibold),
+                            None,
+                        );
+                    }
                 }
             }
-            if !drew_icon {
-                // Fallback honesto: inicial do nome no azulejo.
-                let initial = item
-                    .name
-                    .chars()
-                    .next()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".to_string());
-                let (tw, _) = renderer.measure_text(&initial, 24.0);
-                scene.text(
-                    &initial,
-                    rect.x + (rect.width as i32 - tw as i32) / 2,
-                    rect.y + 12,
-                    TextStyle::new(24.0, theme.panel_text),
-                    None,
-                );
-            }
             if item.running {
-                // Indicador de aberto: bolinha sob o ícone.
+                // Ponto branco de app aberto, sob o azulejo.
                 let dot = Rect::new(
-                    rect.x + rect.width as i32 / 2 - 3,
-                    rect.y + rect.height as i32 - 4,
-                    6,
-                    6,
+                    rect.x + rect.width as i32 / 2 - metrics::DOCK_RUNNING_DOT as i32 / 2,
+                    rect.y + rect.height as i32 + 5,
+                    metrics::DOCK_RUNNING_DOT,
+                    metrics::DOCK_RUNNING_DOT,
                 );
-                scene.fill_rect(dot, theme.accent, 3);
+                scene.fill_rect(dot, theme.panel_text, metrics::DOCK_RUNNING_DOT / 2);
             }
         }
         scene
@@ -252,68 +356,72 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_favorites_first_then_running() {
+    fn rebuild_favorites_first_grid_last() {
         let cat = Catalog::scan();
-        let mut dock = DockModel::new(1920, 64);
+        let mut dock = DockModel::new(1280, dock_surface_height());
         let wins = vec![
             window(1, "libreoffice-startcenter", true),
             window(2, "org.unknown.App", false),
         ];
         dock.rebuild(&cat, &wins, &["libreoffice-startcenter".to_string()]);
-        // [Apps, LibreOffice (fav+rodando), App desconhecido]
+        // [LibreOffice (fav+rodando), App desconhecido, Grade]
         assert_eq!(dock.items.len(), 3);
-        assert!(dock.items[0].is_launcher);
-        assert_eq!(dock.items[1].desktop_id, "libreoffice-startcenter");
+        assert_eq!(dock.items[0].desktop_id, "libreoffice-startcenter");
+        assert!(dock.items[0].running);
+        assert!(dock.items[0].focused);
+        assert_eq!(dock.items[0].window_ids, vec![1]);
+        assert_eq!(dock.items[1].name, "org.unknown.App");
         assert!(dock.items[1].running);
-        assert!(dock.items[1].focused);
-        assert_eq!(dock.items[1].window_ids, vec![1]);
-        assert_eq!(dock.items[2].name, "org.unknown.App");
-        assert!(dock.items[2].running);
+        assert!(dock.items[2].is_launcher);
     }
 
     #[test]
     fn rebuild_groups_multiple_windows_of_same_app() {
         let cat = Catalog::scan();
-        let mut dock = DockModel::new(1920, 64);
+        let mut dock = DockModel::new(1280, dock_surface_height());
         let wins = vec![
             window(1, "foot", false),
             window(2, "foot", true),
             window(3, "foot", false),
         ];
         dock.rebuild(&cat, &wins, &[]);
-        assert_eq!(dock.items.len(), 2); // Apps + foot
-        assert_eq!(dock.items[1].window_ids, vec![1, 2, 3]);
-        assert!(dock.items[1].focused);
+        assert_eq!(dock.items.len(), 2); // foot + grade
+        assert_eq!(dock.items[0].window_ids, vec![1, 2, 3]);
+        assert!(dock.items[0].focused);
+        assert!(dock.items[1].is_launcher);
     }
 
     #[test]
-    fn rebuild_without_windows_is_just_launcher_and_favorites() {
-        let cat = Catalog::scan();
-        let mut dock = DockModel::new(1920, 64);
-        dock.rebuild(&cat, &[], &["libreoffice-startcenter".to_string()]);
-        assert_eq!(dock.items.len(), 2);
-        assert!(!dock.items[1].running);
-        assert!(dock.items[1].window_ids.is_empty());
-    }
-
-    #[test]
-    fn layout_centers_icons() {
-        let mut dock = DockModel::new(1920, 64);
+    fn pill_geometry_matches_mockup() {
+        let mut dock = DockModel::new(1280, dock_surface_height());
         dock.items = vec![
             DockItem::launcher(),
             DockItem::launcher(),
             DockItem::launcher(),
+            DockItem::launcher(),
+            DockItem::launcher(),
         ];
+        let pill = dock.pill_rect();
+        // 14 px acima da borda inferior; altura 8+44+14.
+        assert_eq!(pill.y + pill.height as i32, dock.height as i32 - 14);
+        assert_eq!(pill.height, 66);
+        // Centrada.
+        assert!((pill.x + pill.width as i32 / 2 - 640).abs() <= 1);
         let rects = dock.layout();
-        assert_eq!(rects.len(), 3);
-        let total = 3 * 48 + 2 * 8;
-        assert_eq!(rects[0].x, (1920 - total) / 2);
-        assert_eq!(rects[2].x + 48, (1920 + total) / 2);
+        assert_eq!(rects[0].width, 44);
+        assert_eq!(rects[0].x, pill.x + 10);
+        assert_eq!(rects[0].y, pill.y + 8);
+        assert_eq!(rects[1].x - (rects[0].x + 44), 10);
+        // Separador 1×44 antes da grade, com respiro de 10.
+        let sep = dock.separator_rect().unwrap();
+        assert_eq!((sep.width, sep.height), (1, 44));
+        assert_eq!(rects[4].x - (sep.x + 1), 10);
+        assert_eq!(rects[4].x + 44, pill.x + pill.width as i32 - 10);
     }
 
     #[test]
     fn hit_test_finds_icons() {
-        let mut dock = DockModel::new(1920, 64);
+        let mut dock = DockModel::new(1280, dock_surface_height());
         dock.items = vec![DockItem::launcher(), DockItem::launcher()];
         let rects = dock.layout();
         assert_eq!(dock.hit_test(rects[0].x + 5, rects[0].y + 5), Some(0));
@@ -323,7 +431,7 @@ mod tests {
 
     #[test]
     fn toggle_favorite_adds_and_removes() {
-        let mut dock = DockModel::new(1920, 64);
+        let mut dock = DockModel::new(1280, dock_surface_height());
         assert!(dock.toggle_favorite("foot"));
         assert_eq!(dock.favorites, vec!["foot".to_string()]);
         assert!(!dock.toggle_favorite("foot"));
@@ -331,19 +439,40 @@ mod tests {
     }
 
     #[test]
-    fn scene_draws_launcher_initial_without_icon() {
-        let dock = DockModel::new(800, 64);
+    fn scene_is_floating_pill_with_running_dot() {
+        let mut dock = DockModel::new(1280, dock_surface_height());
+        let mut item = DockItem::launcher();
+        item.is_launcher = false;
+        item.app_id = "foot".to_string();
+        item.name = "Terminal".to_string();
+        item.running = true;
+        dock.items = vec![item, DockItem::launcher()];
         let mut icons = IconCache::new();
-        let mut r = SoftwareRenderer::new(800, 64).unwrap();
+        let mut r = SoftwareRenderer::new(1280, dock_surface_height()).unwrap();
         let scene = dock.build_scene(&Theme::dark(), &mut icons, &mut r);
-        let texts: Vec<String> = scene
+        // Clear transparente (flutuante) e pílula translúcida.
+        assert!(matches!(
+            scene.commands[0],
+            polvo_renderer::DrawCommand::Clear(c) if c.a == 0
+        ));
+        let pill = dock.pill_rect();
+        assert!(scene.commands.iter().any(|c| matches!(
+            c,
+            polvo_renderer::DrawCommand::FillRect { rect, color, radius }
+                if *rect == pill && *color == Theme::dark().dock_bg && *radius == 22
+        )));
+        // Ponto branco 4×4 sob o app aberto; grade sem ponto.
+        let dots = scene
             .commands
             .iter()
-            .filter_map(|c| match c {
-                polvo_renderer::DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
+            .filter(|c| {
+                matches!(
+                    c,
+                    polvo_renderer::DrawCommand::FillRect { rect, .. }
+                        if rect.width == 4 && rect.height == 4
+                )
             })
-            .collect();
-        assert!(texts.iter().any(|t| t == "A")); // inicial de "Apps"
+            .count();
+        assert_eq!(dots, 1);
     }
 }

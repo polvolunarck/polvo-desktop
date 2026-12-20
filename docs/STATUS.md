@@ -1,8 +1,9 @@
 # STATUS — Polvo Desktop
 
-Atualizado: 2026-12-20 -03 (compositor próprio com tela
-de bloqueio real com relógio + dmabuf — ADR 0052 e seção
-no fim deste arquivo; antes: animações ADR 0051,
+Atualizado: 2026-12-20 -03 (tema visual do mockup —
+ADR 0053 e seção no fim deste arquivo; antes: tela de
+bloqueio real com relógio + dmabuf ADR 0052, animações
+ADR 0051,
 workspaces dinâmicos/overview IPC ADR 0050, layout
 flutuante/snap/atalhos ADR 0048 e protocolos ADR 0049;
 código-fonte
@@ -4592,3 +4593,52 @@ inatividade, suspender travado, segundo monitor, ABNT2
 físico; cliente X11 desenhando; fractional-scale,
 viewporter, primary-selection e xdg-activation com
 clientes reais.
+
+## Tema visual do mockup (2026-12-20, ADR 0053)
+
+Pedido do usuário com duas imagens de referência (desktop
+e overview, 1280×720). Aplicado: paleta exata (painel
+sólido `#0a0a0e`, dock translúcido raio 22, accent azul
+`#7ea2ff` padrão, janela escura/clara, papel de parede
+gradiente 160° de três paradas com círculos suaves);
+painel 32 com pílula Atividades + indicador de workspaces,
+data/hora centrada e pílula única de indicadores; dock
+flutuante centrado com tiles coloridos, grade à direita
+após separador e ponto de app aberto; janelas SSD ~60%×60%
+iniciais, raio 12, sombra por foco, barra 44 com título
+centrado e só fechar circular; overview tela cheia
+centrada (busca, miniaturas de workspace com anel, cartões
+~440×270 com anel e nome abaixo, dock embaixo); bloqueio
+sobre fundo preto sólido (pedido dele) com relógio que cabe em
+qualquer largura; Inter 400/500/600 em subconjunto latino
+embutido (OFL, ~137 KB de TTF). Medidas em
+`crates/polvo-shell/src/metrics.rs`. `dock_size` saiu da
+config (campo antigo é ignorado).
+
+**Defeitos da prova VM corrigidos:** dock atrás de janela
+snap/maximizada (layer `Top` + região de entrada só na
+pílula); overview só no canto (reescrita centrada); título
+fantasma no painel (fundo sólido + `Clear`, sem título);
+janela CSD GTK crescendo a cada configure
+(`set_window_geometry` honrada no modelo/posição/hit-test,
+com teste de regressão); `active_window_id` velho ao mover
+seguindo; relógio de bloqueio cortado (pares reais
+medidos, teto de 92% da largura).
+
+**Provado:** testes in-process/snapshot de cena
+(painel/dock/overview), renderer de software e GLES
+compilando com gradiente de três paradas e pesos, capturas
+PNG pelo backend de software comparadas com as referências
+(`docs/evidence/visual/{desktop,overview,bloqueio}.png`,
+fora do git; exemplo `visual_capture` reproduz), benchmark
+antes/depois sem regressão nem alocação por quadro
+(`docs/benchmarks/visual.md`).
+
+**NÃO provado:** o visual em GPU/hardware real (Ironlake)
+e em VM com o novo tema — shader do compositor (papel de
+parede, sombra SDF, barra, recorte de cantos) só compilou;
+custo por quadro no alvo; miniatura real de janela na
+overview (não implementada de propósito — cartão fiel com
+ícone/título reais, limite na ADR 0053); dock da overview é
+réplica desenhada, sem clique próprio; snap mantém
+raio/sombra; CSD/X11 sem raio/sombra nossos.

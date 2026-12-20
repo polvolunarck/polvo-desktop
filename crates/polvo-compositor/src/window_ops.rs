@@ -82,6 +82,7 @@ impl ServerState {
             .set_panel_height(config.panel_height as i32);
         self.set_animations_enabled(config.animations);
         self.set_lock_config(&config.lock);
+        self.visual_light = config.theme == "light";
     }
 
     /// Tamanho lógico da saída da janela (ou da primária, ou
@@ -245,12 +246,13 @@ impl ServerState {
             .borrow_mut()
             .set_window_geometry(window_id, rect);
         if let Some(id) = surface_id {
-            // Com SSD o conteúdo fica abaixo da barra.
-            let bar = self.titlebar_height(window_id);
+            // SSD: abaixo da barra. CSD: margem de sombra
+            // para fora do quadro.
+            let (ox, oy) = self.surface_offset(window_id);
             self.compositor
                 .borrow_mut()
                 .surfaces_mut()
-                .set_position(id, rect.0, rect.1 + bar);
+                .set_position(id, rect.0 + ox, rect.1 + oy);
             self.damage_surface(id);
         }
         self.damage_window_frame(window_id);
@@ -964,6 +966,36 @@ impl ServerState {
     /// motivo para desfazer o snap/maximizar. Sem
     /// `configure` de volta: seria eco do tamanho que o
     /// próprio cliente escolheu.
+    /// Geometria xdg declarada pelo cliente
+    /// (`set_window_geometry`): o retângulo visível dentro
+    /// da superfície. Cliente CSD (GTK) inclui a margem da
+    /// sombra no buffer e declara a janela aqui dentro —
+    /// usar o buffer como geometria fazia a janela crescer
+    /// a cada configure (defeito da prova VM).
+    pub(crate) fn xdg_window_geometry(&self, wl_surface: &wl_surface::WlSurface) -> Option<Rect> {
+        with_states(wl_surface, |states| {
+            states
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry
+                .map(|g| (g.loc.x, g.loc.y, g.size.w, g.size.h))
+        })
+    }
+
+    /// Deslocamento da superfície em relação ao quadro
+    /// externo: barra SSD para baixo, margem CSD para
+    /// fora (a geometria visível começa dentro do buffer).
+    pub(crate) fn surface_offset(&self, window_id: u64) -> (i32, i32) {
+        let bar = self.titlebar_height(window_id);
+        let loc = self
+            .wl_surface_for_window(window_id)
+            .and_then(|surface| self.xdg_window_geometry(&surface))
+            .map(|g| (g.0, g.1))
+            .unwrap_or((0, 0));
+        (-loc.0, bar - loc.1)
+    }
+
     pub(crate) fn note_toplevel_buffer_size(
         &mut self,
         wl_surface: &wl_surface::WlSurface,
@@ -979,13 +1011,18 @@ impl ServerState {
         if window.placement != Placement::Floating {
             return;
         }
-        // O buffer é o conteúdo: com SSD o quadro externo
-        // soma a barra à altura.
+        // O quadro é a geometria declarada (CSD: sem a
+        // margem de sombra do buffer); sem declaração, o
+        // buffer é o conteúdo e com SSD soma a barra.
+        let (w, h) = match self.xdg_window_geometry(wl_surface) {
+            Some((_, _, gw, gh)) if gw > 0 && gh > 0 => (gw, gh),
+            _ => (width as i32, height as i32),
+        };
         let rect = (
             window.geometry.0,
             window.geometry.1,
-            width as i32,
-            height as i32 + self.titlebar_height(window_id),
+            w,
+            h + self.titlebar_height(window_id),
         );
         if rect != window.geometry && width > 0 && height > 0 {
             self.compositor
@@ -1196,14 +1233,40 @@ mod tests {
         let a = make_window(&mut h, "org.example.A");
         // Flutuante centralizada na área útil (1920×1080,
         // painel 32); o tamanho acompanha o buffer do cliente.
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 600));
         assert_eq!(placement(&h, a.id), Placement::Floating);
         // O configure inicial sugeriu o tamanho do layout.
-        assert_eq!(h.client.client().toplevel_configures[0], (1200, 698));
+        assert_eq!(h.client.client().toplevel_configures[0], (1152, 628));
         let b = make_window(&mut h, "org.example.B");
         // Cascata: a segunda nasce deslocada 24 px.
-        assert_eq!(geometry(&h, b.id), (384, 231, 800, 600));
+        assert_eq!(geometry(&h, b.id), (408, 266, 800, 600));
         assert_eq!(focused_id(&h), Some(b.id));
+    }
+
+    #[test]
+    fn csd_window_geometry_does_not_grow_with_shadow_margin() {
+        // Regressão da prova VM: cliente CSD (GTK) com
+        // margem de sombra no buffer declarava a janela em
+        // set_window_geometry, mas o modelo usava o buffer
+        // e a janela crescia a cada configure.
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.Csd");
+        let shm = h.client.bind::<wl_shm::WlShm, ()>("wl_shm", ());
+        let qh = h.client.queue_handle();
+        for (bw, bh) in [(840, 640), (880, 680)] {
+            a.xdg_surface.set_window_geometry(20, 20, 800, 600);
+            let (buffer, _pool) = shm_buffer(&qh, &shm, bw, bh);
+            a.surface.attach(Some(&buffer), 0, 0);
+            a.surface.commit();
+            h.pump_n(4);
+            assert_eq!(geometry(&h, a.id), (384, 242, 800, 600));
+        }
+        // Clique na margem de sombra não é do cliente;
+        // dentro do quadro, é.
+        assert!(h.state.surface_at(370.0, 300.0).is_none());
+        assert!(h.state.surface_at(500.0, 300.0).is_some());
     }
 
     #[test]
@@ -1216,7 +1279,7 @@ mod tests {
         a.toplevel._move(&seat, serial);
         h.pump_n(3);
         drag_to(&mut h, 560.0, 357.0);
-        assert_eq!(geometry(&h, a.id), (460, 307, 800, 600));
+        assert_eq!(geometry(&h, a.id), (484, 342, 800, 600));
         // Arrasta até a borda esquerda e solta: snap meia tela.
         drag_to(&mut h, 0.0, 400.0);
         release(&mut h);
@@ -1252,7 +1315,7 @@ mod tests {
         // Restaurar pelo atalho volta à geometria flutuante.
         tap(&mut h, &[SUPER], DOWN);
         assert_eq!(placement(&h, a.id), Placement::Floating);
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 600));
         // Snap direito pelo atalho.
         tap(&mut h, &[SUPER], RIGHT);
         assert_eq!(placement(&h, a.id), Placement::SnappedRight);
@@ -1268,14 +1331,14 @@ mod tests {
         h.pump_n(3);
         let seat = bind_seat(&mut h);
         let a = make_window(&mut h, "org.example.Resize");
-        // Canto inferior direito da janela (360+800, 207+600).
+        // Canto inferior direito da janela (384+800, 242+600).
         let serial = press_at(&mut h, 1100.0, 750.0);
         a.toplevel
             .resize(&seat, serial, xdg_toplevel::ResizeEdge::BottomRight);
         h.pump_n(3);
         drag_to(&mut h, 1200.0, 800.0);
         release(&mut h);
-        assert_eq!(geometry(&h, a.id), (360, 207, 900, 650));
+        assert_eq!(geometry(&h, a.id), (384, 242, 900, 650));
         assert_eq!(
             h.client.client().toplevel_configures.last(),
             Some(&(900, 650))
@@ -1288,7 +1351,7 @@ mod tests {
         h.pump_n(3);
         drag_to(&mut h, 1400.0, 400.0);
         release(&mut h);
-        assert_eq!(geometry(&h, a.id), (1060, 207, 200, 650));
+        assert_eq!(geometry(&h, a.id), (1084, 242, 200, 650));
     }
 
     #[test]
@@ -1312,7 +1375,7 @@ mod tests {
         a.toplevel.unset_maximized();
         h.pump_n(3);
         assert_eq!(placement(&h, a.id), Placement::Floating);
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 600));
         // Tela cheia ignora o painel.
         a.toplevel.set_fullscreen(None);
         h.pump_n(3);
@@ -1320,7 +1383,7 @@ mod tests {
         assert_eq!(geometry(&h, a.id), (0, 0, 1920, 1080));
         a.toplevel.unset_fullscreen();
         h.pump_n(3);
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 600));
         // Minimizar a focada (b): foco vai para a outra, ela
         // some do plano de render.
         assert_eq!(focused_id(&h), Some(b.id));
@@ -1489,7 +1552,7 @@ mod tests {
         let b = make_window(&mut h, "org.example.B");
         assert_eq!(focused_id(&h), Some(b.id));
         // Clique numa área só de A (B nasceu deslocada).
-        press_at(&mut h, 370.0, 215.0);
+        press_at(&mut h, 394.0, 252.0);
         release(&mut h);
         assert_eq!(focused_id(&h), Some(a.id));
         // A veio para a frente no plano (fundo → topo).
@@ -1630,7 +1693,7 @@ mod tests {
         let end = plan_item(&h, a.id, t0 + Duration::from_secs(2)).expect("janela no plano");
         assert_eq!(end.alpha, 1.0);
         assert_eq!(end.scale, (1.0, 1.0));
-        assert_eq!((end.location.x, end.location.y), (360.0, 207.0));
+        assert_eq!((end.location.x, end.location.y), (384.0, 242.0));
     }
 
     #[test]
@@ -1711,7 +1774,7 @@ mod tests {
         // flutuante já, desenho pousa idêntico no fim.
         tap(&mut h, &[SUPER], DOWN);
         assert_eq!(placement(&h, a.id), Placement::Floating);
-        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        assert_eq!(geometry(&h, a.id), (384, 242, 800, 600));
         let end =
             plan_item(&h, a.id, Instant::now() + Duration::from_secs(2)).expect("janela no plano");
         assert_eq!(end.scale, (1.0, 1.0));

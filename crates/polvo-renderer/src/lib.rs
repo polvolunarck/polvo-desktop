@@ -151,11 +151,16 @@ impl Rect {
     }
 }
 
-/// Gradiente linear entre duas cores. `angle_deg`: 0 = esquerda →
-/// direita, 90 = cima → baixo, no sentido horário.
+/// Gradiente linear entre duas cores, com parada do meio
+/// opcional (o papel de parede do tema tem três paradas).
+/// `angle_deg`: 0 = esquerda → direita, 90 = cima → baixo, no
+/// sentido horário (160° = diagonal descendo para a esquerda,
+/// como no mockup do usuário).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gradient {
     pub start: Color,
+    /// Parada intermediária `(cor, posição em [0, 1])`.
+    pub mid: Option<(Color, f32)>,
     pub end: Color,
     pub angle_deg: f32,
 }
@@ -164,6 +169,18 @@ impl Gradient {
     pub const fn linear(start: Color, end: Color, angle_deg: f32) -> Self {
         Self {
             start,
+            mid: None,
+            end,
+            angle_deg,
+        }
+    }
+
+    /// Gradiente de três paradas: início, meio em `mid_pos`
+    /// (0..1) e fim.
+    pub const fn three(start: Color, mid: Color, mid_pos: f32, end: Color, angle_deg: f32) -> Self {
+        Self {
+            start,
+            mid: Some((mid, mid_pos)),
             end,
             angle_deg,
         }
@@ -172,13 +189,27 @@ impl Gradient {
     /// Cor interpolada em `t` (0 = start, 1 = end), com clamp.
     pub fn color_at(&self, t: f32) -> Color {
         let t = t.clamp(0.0, 1.0);
-        let lerp = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * t).round() as u8 };
-        Color::rgba(
-            lerp(self.start.r, self.end.r),
-            lerp(self.start.g, self.end.g),
-            lerp(self.start.b, self.end.b),
-            lerp(self.start.a, self.end.a),
-        )
+        let mix = |a: Color, b: Color, u: f32| -> Color {
+            let lerp =
+                |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * u).round() as u8 };
+            Color::rgba(
+                lerp(a.r, b.r),
+                lerp(a.g, b.g),
+                lerp(a.b, b.b),
+                lerp(a.a, b.a),
+            )
+        };
+        match self.mid {
+            Some((mid, pos)) => {
+                let pos = pos.clamp(0.01, 0.99);
+                if t <= pos {
+                    mix(self.start, mid, t / pos)
+                } else {
+                    mix(mid, self.end, (t - pos) / (1.0 - pos))
+                }
+            }
+            None => mix(self.start, self.end, t),
+        }
     }
 }
 
@@ -293,12 +324,28 @@ impl Image {
     }
 }
 
-/// Peso da fonte para texto.
+/// Peso da fonte para texto. O tema usa 400/500/600 (Inter
+/// embutida no `polvo-text`); `Bold` é o nome histórico do
+/// 600 (não há face 700 embutida — peso é o do tema, não um
+/// negrito pesado).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FontWeight {
     #[default]
     Regular,
+    Medium,
+    Semibold,
     Bold,
+}
+
+impl FontWeight {
+    /// Peso numérico (escala CSS/OpenType) para o motor de texto.
+    pub const fn value(self) -> u16 {
+        match self {
+            FontWeight::Regular => 400,
+            FontWeight::Medium => 500,
+            FontWeight::Semibold | FontWeight::Bold => 600,
+        }
+    }
 }
 
 /// Alinhamento horizontal do texto dentro de `max_width`.
@@ -331,6 +378,11 @@ impl TextStyle {
 
     pub const fn bold(mut self) -> Self {
         self.weight = FontWeight::Bold;
+        self
+    }
+
+    pub const fn weight(mut self, weight: FontWeight) -> Self {
+        self.weight = weight;
         self
     }
 
@@ -514,6 +566,77 @@ impl Scene {
         });
     }
 
+    /// Acrescenta os comandos de outra cena deslocados de
+    /// `(dx, dy)` (a overview desenha a réplica do dock com a
+    /// mesma cena do dock, transladada — sem duplicar o desenho).
+    /// `Clear` da outra cena é ignorado.
+    pub fn extend_translated(&mut self, other: &Scene, dx: i32, dy: i32) {
+        for cmd in &other.commands {
+            let moved = match cmd {
+                DrawCommand::Clear(_) => continue,
+                DrawCommand::FillRect {
+                    rect,
+                    color,
+                    radius,
+                } => DrawCommand::FillRect {
+                    rect: rect.offset(dx, dy),
+                    color: *color,
+                    radius: *radius,
+                },
+                DrawCommand::Gradient {
+                    rect,
+                    gradient,
+                    radius,
+                } => DrawCommand::Gradient {
+                    rect: rect.offset(dx, dy),
+                    gradient: *gradient,
+                    radius: *radius,
+                },
+                DrawCommand::Border {
+                    rect,
+                    border,
+                    radius,
+                } => DrawCommand::Border {
+                    rect: rect.offset(dx, dy),
+                    border: *border,
+                    radius: *radius,
+                },
+                DrawCommand::Shadow {
+                    rect,
+                    shadow,
+                    radius,
+                } => DrawCommand::Shadow {
+                    rect: rect.offset(dx, dy),
+                    shadow: *shadow,
+                    radius: *radius,
+                },
+                DrawCommand::Image {
+                    rect,
+                    image,
+                    opacity,
+                } => DrawCommand::Image {
+                    rect: rect.offset(dx, dy),
+                    image: Arc::clone(image),
+                    opacity: *opacity,
+                },
+                DrawCommand::Text {
+                    text,
+                    x,
+                    y,
+                    style,
+                    max_width,
+                } => DrawCommand::Text {
+                    text: text.clone(),
+                    x: x + dx,
+                    y: y + dy,
+                    style: *style,
+                    max_width: *max_width,
+                },
+            };
+            self.commands.push(moved);
+        }
+    }
+
     pub fn text(&mut self, text: &str, x: i32, y: i32, style: TextStyle, max_width: Option<f32>) {
         self.commands.push(DrawCommand::Text {
             text: text.to_string(),
@@ -620,6 +743,14 @@ pub trait Renderer {
     /// de `&mut` porque o cache de layout do motor de texto é mutável.
     fn measure_text(&mut self, text: &str, size_px: f32) -> (f32, f32);
 
+    /// Mede com peso específico (o painel mede o rótulo no peso
+    /// em que ele é desenhado, senão a pílula nasce torta).
+    /// Padrão: ignora o peso — backends com motor de texto
+    /// sobrescrevem.
+    fn measure_text_styled(&mut self, text: &str, size_px: f32, _weight: FontWeight) -> (f32, f32) {
+        self.measure_text(text, size_px)
+    }
+
     /// Avisa se a superfície está visível. Quando invisível, o shell
     /// suspende animações (não amostra `Animation`) e o backend pode
     /// pular o `present` (ver `GlesRenderer`). Padrão: sem efeito.
@@ -655,6 +786,9 @@ impl Renderer for Box<dyn Renderer> {
     }
     fn measure_text(&mut self, text: &str, size_px: f32) -> (f32, f32) {
         (**self).measure_text(text, size_px)
+    }
+    fn measure_text_styled(&mut self, text: &str, size_px: f32, weight: FontWeight) -> (f32, f32) {
+        (**self).measure_text_styled(text, size_px, weight)
     }
     fn set_visible(&mut self, visible: bool) {
         (**self).set_visible(visible)
@@ -735,6 +869,25 @@ mod tests {
         let mid = g.color_at(0.5);
         assert_eq!(mid, Color::rgb(128, 128, 128));
         assert_eq!(g.color_at(2.0), Color::rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn gradient_three_stops() {
+        let g = Gradient::three(
+            Color::rgb(0, 0, 0),
+            Color::rgb(255, 0, 0),
+            0.55,
+            Color::rgb(255, 255, 255),
+            160.0,
+        );
+        assert_eq!(g.color_at(0.0), Color::rgb(0, 0, 0));
+        assert_eq!(g.color_at(0.55), Color::rgb(255, 0, 0));
+        assert_eq!(g.color_at(1.0), Color::rgb(255, 255, 255));
+        // Antes do meio só o canal vermelho sobe.
+        assert_eq!(g.color_at(0.275).g, 0);
+        assert_eq!(FontWeight::Medium.value(), 500);
+        assert_eq!(FontWeight::Semibold.value(), 600);
+        assert_eq!(FontWeight::Bold.value(), 600);
     }
 
     #[test]

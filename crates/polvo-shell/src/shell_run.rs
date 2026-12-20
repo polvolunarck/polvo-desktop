@@ -227,19 +227,24 @@ pub fn run() -> Result<()> {
         .unwrap_or((1920, 1080));
     shell.resize_outputs(out_w, out_h);
 
+    // Dock flutuante na camada Top: sempre acima das janelas
+    // (na Bottom ele ficava atrás de snap/maximizada — defeito
+    // da prova na VM). Sem zona exclusiva: flutua sobre a área
+    // útil, como no mockup; a região de entrada é só a pílula.
+    let dock_h = crate::dock::dock_surface_height();
     let dock_cfg = LayerConfig {
         namespace: "polvo-dock".to_string(),
-        layer: LayerKind::Bottom,
+        layer: LayerKind::Top,
         anchor_top: false,
         anchor_bottom: true,
         anchor_left: true,
         anchor_right: true,
         width: 0,
-        height: shell.config.dock_size,
-        exclusive_zone: shell.config.dock_size as i32,
+        height: dock_h,
+        exclusive_zone: 0,
         keyboard: KeyboardMode::None,
     };
-    let mut dock = Surface::create(&dock_cfg, out_w, shell.config.dock_size)?;
+    let mut dock = Surface::create(&dock_cfg, out_w, dock_h)?;
     let mut overlay: Option<(OverlayKind, Surface)> = None;
     let mut keys = KeyTranslator::new();
     let mut panel_pos = (0.0f64, 0.0f64);
@@ -484,6 +489,15 @@ pub fn run() -> Result<()> {
             }
         }
         if dirty.dock || dock.resize_if_needed().unwrap_or(false) {
+            // Região de entrada só na pílula: o resto da faixa
+            // transparente não rouba clique da janela embaixo.
+            let pill = shell.dock.pill_rect();
+            dock.client.set_input_region(Some((
+                pill.x,
+                pill.y,
+                pill.width as i32,
+                pill.height as i32,
+            )));
             let scene = shell.dock_scene(dock.renderer.as_renderer());
             if let Err(e) = dock.draw(&scene) {
                 log::warn!("não desenhou o dock ({e})");
@@ -587,11 +601,11 @@ fn handle_overlay_click(
     kind: OverlayKind,
     x: i32,
     y: i32,
-    renderer: &mut dyn Renderer,
+    _renderer: &mut dyn Renderer,
 ) {
     match kind {
         OverlayKind::Overview => {
-            match shell.overview.hit_test(x, y, renderer) {
+            match shell.overview.hit_test(x, y) {
                 OverviewHit::Workspace(i) => {
                     // Troca de workspace e o overview FICA
                     // aberto mostrando o estado novo (Esc ou
@@ -615,7 +629,7 @@ fn handle_overlay_click(
                 }
                 OverviewHit::SearchField | OverviewHit::None => {
                     // Clique fora de cartão/pílula fecha o overview.
-                    if matches!(shell.overview.hit_test(x, y, renderer), OverviewHit::None) {
+                    if matches!(shell.overview.hit_test(x, y), OverviewHit::None) {
                         shell.close_overlay();
                     }
                 }
@@ -931,7 +945,8 @@ mod tests {
         assert_eq!(shell.workspaces.len(), 2);
         assert_eq!(shell.windows.len(), 2);
         assert_eq!(shell.focused_window_id, Some(1));
-        assert_eq!(shell.panel.focused_title.as_deref(), Some("Janela 1"));
+        assert_eq!(shell.panel.workspace_count, 2);
+        assert_eq!(shell.panel.workspace_active, 0);
         assert_eq!(shell.overview.windows.len(), 2);
         // Dock agrupa as duas janelas do foot num item.
         let foot = shell
@@ -957,7 +972,7 @@ mod tests {
         assert_eq!(shell.focused_window_id, Some(5));
         shell.apply_event(IpcEvent::WindowFocusChanged { id: None });
         assert_eq!(shell.focused_window_id, None);
-        assert!(shell.panel.focused_title.is_none());
+
         shell.apply_event(IpcEvent::WindowClosed { id: 5 });
         assert!(shell.windows.is_empty());
     }

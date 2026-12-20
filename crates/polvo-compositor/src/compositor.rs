@@ -378,6 +378,15 @@ impl Compositor {
         }
         self.workspaces.set_active_window(target, Some(window_id));
         if follow {
+            // A origem não pode ficar apontando para a janela
+            // que saiu (active_window_id velho no IPC): a
+            // ativa dela passa a ser a próxima focável que
+            // ficou, ou nenhuma.
+            let next_origin = self
+                .windows
+                .next_focusable(origin_workspace, Some(window_id));
+            self.workspaces
+                .set_active_window(origin_workspace, next_origin);
             // Segue a janela: troca de workspace e foca-a
             // (desminimizando, como o foco normal).
             self.activate_workspace(target);
@@ -1050,6 +1059,12 @@ mod tests {
         assert_eq!(compositor.windows.focused(), None);
         let b = compositor.open_window(Some("foot".to_string()), None, None);
         assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 3);
+        // Regressão (prova VM): a origem não aponta mais
+        // para a janela que saiu seguindo.
+        assert_eq!(
+            compositor.workspaces.get(1).unwrap().active_window_id,
+            Some(a)
+        );
         assert_eq!(
             compositor
                 .workspaces
@@ -1117,6 +1132,12 @@ mod tests {
             compositor.windows.get(b).unwrap().workspace_id
         );
         assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 3);
+        // Regressão (prova VM): a origem não aponta mais
+        // para a janela que saiu seguindo.
+        assert_eq!(
+            compositor.workspaces.get(1).unwrap().active_window_id,
+            Some(a)
+        );
         // Mover sem seguir (ação do shell): volta `b` ao 1
         // sem trocar de workspace; o foco fica onde está
         // (workspace 2, agora vazio -> sem foco preso).

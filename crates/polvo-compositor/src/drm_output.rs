@@ -65,7 +65,7 @@ pub type GbmDrmCompositor =
 /// preto. Com modeset OK e nenhum cliente, a tela mostra
 /// esta cor: é a diferença visível entre "compositor de pé
 /// sem clientes" e "tela preta morta" no hardware real.
-pub const BACKGROUND_COLOR: [f32; 4] = [10.0 / 255.0, 25.0 / 255.0, 41.0 / 255.0, 1.0];
+pub const BACKGROUND_COLOR: [f32; 4] = crate::visual::hex(0x1e3a63);
 
 /// Estado de apresentação de uma saída.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

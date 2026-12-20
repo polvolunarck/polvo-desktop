@@ -128,7 +128,6 @@ impl Shell {
         panel.show_seconds = config.show_seconds;
         panel.tick(now, indicators.clone());
         let config_text = polvo_config::config_path().and_then(|p| std::fs::read_to_string(p).ok());
-        let dock_size = config.dock_size;
         let mut shell = Self {
             config,
             catalog,
@@ -152,7 +151,7 @@ impl Shell {
             workspaces: Vec::new(),
             focused_window_id: None,
             panel,
-            dock: DockModel::new(1920, dock_size),
+            dock: DockModel::new(1920, crate::dock::dock_surface_height()),
             overview: OverviewModel::new(1920, 1080),
             grid: GridModel::new(1920, 1080),
             overlay: None,
@@ -278,8 +277,7 @@ impl Shell {
                     log::warn!("config.toml inválido após edição ({e}); mantendo a atual");
                     return false;
                 }
-                let size_changed = cfg.panel_height != self.config.panel_height
-                    || cfg.dock_size != self.config.dock_size;
+                let size_changed = cfg.panel_height != self.config.panel_height;
                 self.config = cfg;
                 self.theme = Theme::from_config(&self.config.theme, &self.config.accent);
                 self.panel.show_seconds = self.config.show_seconds;
@@ -288,7 +286,7 @@ impl Shell {
                 self.dirty.overlay = true;
                 log::info!("config.toml recarregado (tema: {})", self.config.theme);
                 if size_changed {
-                    log::info!("altura do painel/dock mudou; reinicie o shell para aplicar");
+                    log::info!("altura do painel mudou; reinicie o shell para aplicar");
                 }
                 true
             }
@@ -305,7 +303,7 @@ impl Shell {
         self.panel.width = width;
         self.panel.height = panel_h;
         self.dock.width = width;
-        self.dock.height = self.config.dock_size;
+        self.dock.height = crate::dock::dock_surface_height();
         self.overview.width = width;
         self.overview.height = height;
         self.grid.width = width;
@@ -452,16 +450,22 @@ impl Shell {
         self.sync_panel_title();
     }
 
+    /// Indicador de workspaces do painel + relógio da overview
+    /// acompanham o estado real (o painel do tema não mostra
+    /// título de janela — mockup do usuário).
     fn sync_panel_title(&mut self) {
-        let before = self.panel.focused_title.clone();
-        self.panel.focused_title = self
-            .windows
+        let count = self.workspaces.len().max(1);
+        let active = self
+            .workspaces
             .iter()
-            .find(|w| w.is_focused)
-            .map(|w| w.display_title());
-        if self.panel.focused_title != before {
+            .position(|w| w.is_focused || w.is_active)
+            .unwrap_or(0);
+        if self.panel.workspace_count != count || self.panel.workspace_active != active {
+            self.panel.workspace_count = count;
+            self.panel.workspace_active = active;
             self.dirty.panel = true;
         }
+        self.overview.clock_text = self.panel.clock_text();
     }
 
     fn sync_dock(&mut self) {
@@ -559,7 +563,13 @@ impl Shell {
         }
         if kind == OverlayKind::Overview {
             self.overview.query.clear();
-            self.overview.selected = 0;
+            // Seleção nasce na janela focada (anel do mockup).
+            self.overview.selected = self
+                .overview
+                .filtered_windows()
+                .iter()
+                .position(|w| w.is_focused)
+                .unwrap_or(0);
         }
         self.overlay = Some(kind);
         self.overlay_request = Some(kind);
@@ -898,7 +908,7 @@ impl Shell {
     }
 
     /// Cena do painel.
-    pub fn panel_scene(&self, renderer: &mut dyn Renderer) -> Scene {
+    pub fn panel_scene(&mut self, renderer: &mut dyn Renderer) -> Scene {
         self.panel.build_scene(&self.theme, renderer)
     }
 
@@ -912,8 +922,23 @@ impl Shell {
     pub fn overlay_scene(&mut self, renderer: &mut dyn Renderer) -> Scene {
         match self.overlay {
             Some(OverlayKind::Overview) => {
-                self.overview
-                    .build_scene(&self.theme, &self.catalog, &mut self.icons, renderer)
+                self.overview.clock_text = self.panel.clock_text();
+                let mut scene = self.overview.build_scene(
+                    &self.theme,
+                    &self.catalog,
+                    &mut self.icons,
+                    renderer,
+                );
+                // Dock visível embaixo na overview (referência):
+                // a mesma cena do dock, transladada para o
+                // rodapé da tela cheia. Visual — o clique segue
+                // sendo da overview (cartões/busca/workspaces).
+                let dock_scene = self
+                    .dock
+                    .build_scene(&self.theme, &mut self.icons, renderer);
+                let dy = self.overview.height as i32 - self.dock.height as i32;
+                scene.extend_translated(&dock_scene, 0, dy);
+                scene
             }
             Some(OverlayKind::Grid) => {
                 self.grid

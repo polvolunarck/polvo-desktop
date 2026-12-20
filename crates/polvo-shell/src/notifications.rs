@@ -50,9 +50,10 @@ pub fn scene(
     let mut scene = Scene::new();
     let rows = ordered(center);
     let height = NOTIF_TOP + rows.len() as i32 * NOTIF_ROW_H + 48;
-    scene.fill_rect(
+    scene.clear(theme.overlay_bg);
+    scene.gradient(
         Rect::new(0, 0, width, height.max(200) as u32),
-        theme.overlay_bg,
+        theme.overview_gradient(),
         0,
     );
     let title = TextStyle::new(20.0, theme.card_text).bold();
