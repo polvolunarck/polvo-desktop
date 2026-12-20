@@ -33,7 +33,11 @@ O projeto tem duas gerações que coexistem:
   estilo GNOME (um vazio sempre no fim, mover janela com
   Super+Shift+1..9), animações simples (abrir/fechar/
   minimizar, maximizar/snap e deslize de workspace,
-  desligáveis com `animations = false`) e IPC próprio no
+  desligáveis com `animations = false`), tela de bloqueio
+  real com relógio gigante `HH:MM:SS` em fundo preto
+  (Super+L, inatividade configurável, desbloqueio pela
+  senha via PAM; `ext-session-lock-v1` para clientes de
+  trava externos), buffers `linux-dmabuf` e IPC próprio no
   mesmo formato do Niri —
   é por ele que o shell mostra painel, dock e overview (toque
   em Super) com as janelas reais nesta sessão. Ele é uma

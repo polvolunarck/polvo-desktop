@@ -21,6 +21,9 @@ use wayland_client::protocol::{
     wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
@@ -113,6 +116,13 @@ pub(crate) struct ClientState {
     pub primary_offer_proxies: Vec<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>,
     /// Cada `selection` do device primário: oferta ou não.
     pub primary_selection_offers: Vec<bool>,
+    /// Quantos `locked` do ext-session-lock.
+    pub lock_locked: u32,
+    /// Quantos `finished` do ext-session-lock (recusa).
+    pub lock_finished: u32,
+    /// (serial, largura, altura) de cada configure da
+    /// superfície de trava.
+    pub lock_configures: Vec<(u32, u32, u32)>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ClientState {
@@ -745,6 +755,55 @@ impl Dispatch<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1, ()> for ClientSt
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<ext_session_lock_manager_v1::ExtSessionLockManagerV1, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+        _event: ext_session_lock_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ext_session_lock_v1::ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_session_lock_v1::Event::Locked => state.lock_locked += 1,
+            ext_session_lock_v1::Event::Finished => state.lock_finished += 1,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            state.lock_configures.push((serial, width, height));
+        }
     }
 }
 

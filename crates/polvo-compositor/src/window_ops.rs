@@ -81,6 +81,7 @@ impl ServerState {
             .borrow_mut()
             .set_panel_height(config.panel_height as i32);
         self.set_animations_enabled(config.animations);
+        self.set_lock_config(&config.lock);
     }
 
     /// Tamanho lógico da saída da janela (ou da primária, ou
@@ -536,6 +537,9 @@ impl ServerState {
             .map(|w| (w.id, w.placement));
         match action {
             ShortcutAction::Exit => return true,
+            ShortcutAction::Lock => {
+                self.lock_internal();
+            }
             ShortcutAction::SwitchWindow { backward } => self.switch_window(backward),
             ShortcutAction::CloseWindow => {
                 if let Some((id, _)) = focused {
@@ -996,6 +1000,18 @@ impl ServerState {
     /// é para encerrar a sessão.
     pub fn handle_key_event(&mut self, code: u32, state: PressState) -> bool {
         self.apply_input(CompositorInputEvent::Key { code, state });
+        // Travado: atalho nenhum funciona (nem o de sair).
+        // Na trava interna a tecla é da senha; na de
+        // protocolo, vai para a superfície de trava pelo
+        // foco do seat (ADR 0052).
+        if self.is_locked() {
+            match self.lock_source() {
+                Some(crate::lock::LockSource::Internal) => self.lock_key(code, state),
+                Some(crate::lock::LockSource::Protocol) => self.send_key(code, state),
+                None => {}
+            }
+            return false;
+        }
         match self.handle_key(code, state) {
             KeyOutcome::Exit => true,
             KeyOutcome::Consumed => false,

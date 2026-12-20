@@ -90,16 +90,21 @@ pub struct RasterizedGlyph {
     pub kind: GlyphKind,
 }
 
+/// Entrada do cache de layout: (texto, tamanho bits, peso,
+/// largura máx. bits, hash da família, layout).
+type LayoutCacheEntry = (String, u32, u16, u32, u64, Rc<TextLayout>);
+
 /// Motor de texto: sistema de fontes + cache de rasterização.
 pub struct TextEngine {
     font_system: FontSystem,
     swash: SwashCache,
     /// Cache de layout indexado por hash de
-    /// `(texto, tamanho, peso, largura máx.)`. A chave é um hash (sem
-    /// alocar `String` por chamada — o caminho quente do shell mede
-    /// o mesmo rótulo todo quadro); a entrada guarda o texto original
-    /// e a conferência de igualdade protege contra colisão de hash.
-    layout_cache: HashMap<u64, (String, u32, u8, u32, Rc<TextLayout>)>,
+    /// `(texto, tamanho, peso, largura máx., família)`. A chave é um
+    /// hash (sem alocar `String` por chamada — o caminho quente do
+    /// shell mede o mesmo rótulo todo quadro); a entrada guarda o
+    /// texto original e a conferência de igualdade protege contra
+    /// colisão de hash.
+    layout_cache: HashMap<u64, LayoutCacheEntry>,
 }
 
 impl TextEngine {
@@ -123,6 +128,35 @@ impl TextEngine {
     /// Quantas faces de fonte o sistema de fontes conhece.
     pub fn font_face_count(&self) -> usize {
         self.font_system.db().faces().count()
+    }
+
+    /// Carrega um arquivo de fonte extra (ex.: a fonte do relógio
+    /// da tela de bloqueio, `PolvoClock.ttf` — ADR 0052) além das
+    /// fontes do sistema. Depois disto, `layout_styled` com o nome
+    /// da família encontra a fonte mesmo sem ela instalada no
+    /// sistema. Erro se o arquivo não existir ou não for fonte.
+    pub fn load_font_file(&mut self, path: &std::path::Path) -> Result<()> {
+        self.font_system
+            .db_mut()
+            .load_font_file(path)
+            .map_err(|e| Error::Renderer(format!("não carregou a fonte {path:?}: {e}")))
+    }
+
+    /// Carrega uma fonte de bytes em memória (a do relógio da
+    /// trava vai embutida no binário do compositor — ADR
+    /// 0052). Bytes que não são fonte são ignorados pelo
+    /// fontdb; quem chama confere com `has_family`.
+    pub fn load_font_data(&mut self, data: Vec<u8>) {
+        self.font_system.db_mut().load_font_data(data);
+    }
+
+    /// A família existe entre as fontes conhecidas? (Para quem
+    /// carrega fonte própria decidir o fallback sem adivinhar.)
+    pub fn has_family(&self, family: &str) -> bool {
+        self.font_system
+            .db()
+            .faces()
+            .any(|face| face.families.iter().any(|(name, _)| name == family))
     }
 
     /// Quantas entradas de layout estão no cache.
@@ -150,9 +184,26 @@ impl TextEngine {
         weight_bold: bool,
         max_width: Option<f32>,
     ) -> Rc<TextLayout> {
+        let weight = if weight_bold { 700 } else { 400 };
+        self.layout_styled(text, size_px, weight, None, max_width)
+    }
+
+    /// Layout com peso numérico (100–900) e família nomeada
+    /// (`None` = sans do sistema). É o caminho do relógio da tela
+    /// de bloqueio (família "Polvo Clock", peso 900 — ADR 0052);
+    /// família desconhecida cai para a sans do sistema pelo
+    /// casamento de fontes do cosmic-text, sem erro.
+    pub fn layout_styled(
+        &mut self,
+        text: &str,
+        size_px: f32,
+        weight: u16,
+        family: Option<&str>,
+        max_width: Option<f32>,
+    ) -> Rc<TextLayout> {
         let size_bits = size_px.to_bits();
-        let weight = weight_bold as u8;
         let width_bits = max_width.map_or(0, f32::to_bits);
+        let family_hash = family.map_or(0, |f| fnv(f.as_bytes()));
         let mut h = fnv(text.as_bytes());
         h ^= size_bits as u64;
         h = h.wrapping_mul(0x100000001b3);
@@ -160,8 +211,15 @@ impl TextEngine {
         h = h.wrapping_mul(0x100000001b3);
         h ^= width_bits as u64;
         h = h.wrapping_mul(0x100000001b3);
-        if let Some((cached_text, s, w, mw, layout)) = self.layout_cache.get(&h) {
-            if *cached_text == text && *s == size_bits && *w == weight && *mw == width_bits {
+        h ^= family_hash;
+        h = h.wrapping_mul(0x100000001b3);
+        if let Some((cached_text, s, w, mw, fh, layout)) = self.layout_cache.get(&h) {
+            if *cached_text == text
+                && *s == size_bits
+                && *w == weight
+                && *mw == width_bits
+                && *fh == family_hash
+            {
                 return Rc::clone(layout);
             }
             // Colisão de hash (praticamente impossível): trata como miss.
@@ -169,7 +227,7 @@ impl TextEngine {
         if self.layout_cache.len() >= LAYOUT_CACHE_CAP {
             self.layout_cache.clear();
         }
-        let layout = Rc::new(self.layout_uncached(text, size_px, weight_bold, max_width));
+        let layout = Rc::new(self.layout_uncached(text, size_px, weight, family, max_width));
         self.layout_cache.insert(
             h,
             (
@@ -177,6 +235,7 @@ impl TextEngine {
                 size_bits,
                 weight,
                 width_bits,
+                family_hash,
                 Rc::clone(&layout),
             ),
         );
@@ -187,7 +246,8 @@ impl TextEngine {
         &mut self,
         text: &str,
         size_px: f32,
-        weight_bold: bool,
+        weight: u16,
+        family: Option<&str>,
         max_width: Option<f32>,
     ) -> TextLayout {
         if text.is_empty() || size_px <= 0.0 {
@@ -200,12 +260,11 @@ impl TextEngine {
         let metrics = Metrics::relative(size_px, 1.0);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         let mut attrs = Attrs::new();
-        attrs.family = Family::SansSerif;
-        attrs.weight = if weight_bold {
-            Weight::BOLD
-        } else {
-            Weight::NORMAL
+        attrs.family = match family {
+            Some(name) => Family::Name(name),
+            None => Family::SansSerif,
         };
+        attrs.weight = Weight(weight);
         buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
         buffer.set_size(&mut self.font_system, max_width, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -358,6 +417,65 @@ mod tests {
         let b = e.layout("Configurações", 14.0, false, None);
         assert!(Rc::ptr_eq(&a, &b));
         assert_eq!(e.layout_cache_len(), 1);
+    }
+
+    /// Base64 mínimo para o teste da fonte (o decoder de
+    /// verdade é o do build.rs do compositor).
+    fn decode_base64(text: &str) -> Vec<u8> {
+        fn value(byte: u8) -> Option<u32> {
+            match byte {
+                b'A'..=b'Z' => Some((byte - b'A') as u32),
+                b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+                b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let mut out = Vec::new();
+        let (mut acc, mut bits) = (0u32, 0);
+        for byte in text.bytes() {
+            if byte == b'=' {
+                break;
+            }
+            let Some(v) = value(byte) else { continue };
+            acc = (acc << 6) | v;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn clock_font_loads_and_renders_digits() {
+        // A fonte do relógio da tela de bloqueio (ADR 0052):
+        // subset só-dígitos em assets/fonts, família "Polvo Clock".
+        let mut e = engine();
+        // A forma versionada é o .b64 (texto); o build.rs do
+        // compositor decodifica e embute. Aqui o teste
+        // decodifica igual e carrega de memória.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/PolvoClock.ttf.b64");
+        let encoded = std::fs::read_to_string(&path).expect("lê PolvoClock.ttf.b64");
+        e.load_font_data(decode_base64(&encoded));
+        assert!(e.has_family("Polvo Clock"));
+        let layout = e.layout_styled("23", 200.0, 900, Some("Polvo Clock"), None);
+        assert_eq!(layout.glyphs.len(), 2);
+        assert!(layout.width > 0.0);
+        // Condensada pesada: avanço de dígito ~0,586em (medido),
+        // dois dígitos a 200px ≈ 234px.
+        assert!(
+            layout.width > 200.0 && layout.width < 250.0,
+            "largura {}",
+            layout.width
+        );
+        // Arquivo inexistente é erro, não silêncio.
+        assert!(e
+            .load_font_file(std::path::Path::new("/não/existe.ttf"))
+            .is_err());
     }
 
     #[test]

@@ -2,11 +2,12 @@
 //! `docs/decisions/0012-lock-sessao-fase6.md`).
 //!
 //! Bloqueio, desbloqueio e encerramento da sessão pelo mecanismo
-//! real do sistema (`org.freedesktop.login1` over D-Bus). NUNCA
-//! autenticação própria: o Polvo não recebe, armazena ou simula
-//! senha — o desbloqueio é o método `Unlock()` do logind, cuja
-//! autorização é do agente do sistema (PAM). Sem logind (ou sem
-//! barramento do sistema), tudo falha com erro claro.
+//! real do sistema (`org.freedesktop.login1` over D-Bus). A
+//! autenticação da tela de bloqueio é PAM no compositor próprio
+//! (ADR 0052); aqui ficam os sinais e o `LockedHint` do logind
+//! (`wait_lock_signal`/`set_locked_hint`) e os métodos
+//! `Lock()`/`Unlock()` para quem pede ao sistema. Sem logind
+//! (ou sem barramento do sistema), tudo falha com erro claro.
 //!
 //! O logout principal do shell é o `Action::Quit` do Niri
 //! (`polvo-ipc`); o `terminate()` do logind é o fallback quando
@@ -111,8 +112,9 @@ impl LogindSession {
     }
 
     /// Bloqueia a sessão (`Lock()` do logind). O logind emite o
-    /// sinal `Lock` e marca `LockedHint`; a tela de bloqueio do
-    /// shell é a parte visual (ver `polvo-shell`).
+    /// sinal `Lock` e marca `LockedHint`; quem trava de verdade
+    /// é o compositor (relógio + PAM, ADR 0052) ao ouvir o
+    /// sinal.
     pub fn lock(&self) -> Result<()> {
         let proxy = self.session_proxy()?;
         let _: () = proxy.call("Lock", &()).map_err(dbus_err)?;
@@ -136,6 +138,35 @@ impl LogindSession {
         let proxy = self.session_proxy()?;
         let _: () = proxy.call("Terminate", &()).map_err(dbus_err)?;
         Ok(())
+    }
+
+    /// Marca/desmarca o `LockedHint` da sessão
+    /// (`SetLockedHint`): quem trava de verdade (o compositor
+    /// próprio, ADR 0052) avisa o logind, para o resto do
+    /// sistema (greeter, `loginctl`) saber que a sessão está
+    /// bloqueada. É só o aviso — a trava é de quem chama.
+    pub fn set_locked_hint(&self, locked: bool) -> Result<()> {
+        let proxy = self.session_proxy()?;
+        let _: () = proxy.call("SetLockedHint", &locked).map_err(dbus_err)?;
+        Ok(())
+    }
+
+    /// Bloqueia esperando o sinal `Lock` da sessão (o logind
+    /// pede o bloqueio: `loginctl lock-session`, suspender,
+    /// troca de usuário). Devolve `Ok(())` a cada sinal; quem
+    /// chama decide travar. Pensado para rodar numa thread
+    /// própria do compositor — o sinal `Unlock` NÃO é
+    /// escutado de propósito: desbloquear exige a senha na
+    /// tela de bloqueio, nunca um sinal (ADR 0052).
+    pub fn wait_lock_signal(&self) -> Result<()> {
+        let proxy = self.session_proxy()?;
+        let mut signals = proxy.receive_signal("Lock").map_err(dbus_err)?;
+        match signals.next() {
+            Some(_) => Ok(()),
+            None => Err(Error::Dbus(
+                "barramento fechou esperando o sinal Lock".to_string(),
+            )),
+        }
     }
 
     /// A sessão está bloqueada (`LockedHint`)?

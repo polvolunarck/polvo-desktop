@@ -61,3 +61,12 @@ workspace_prefix = "Super"
 # Workspace anterior/seguinte.
 workspace_previous = "Ctrl+Alt+Left"
 workspace_next = "Ctrl+Alt+Right"
+# Travar a tela (relógio gigante, desbloqueio pela senha).
+# String vazia desliga o atalho.
+lock = "Super+L"
+
+# Tela de bloqueio do compositor próprio.
+[lock]
+# Segundos sem tecla nem ponteiro até travar sozinho.
+# 300 = 5 minutos; 0 desliga a trava automática.
+idle_timeout_seconds = 300

@@ -124,12 +124,14 @@ use smithay::xwayland::XWaylandClientData;
 use crate::animation::{map_rect, Animations, FrameVisual, GhostItem};
 use crate::backend::{self, EglBackend};
 use crate::compositor::{Compositor, LocalWindowManager};
+use crate::dmabuf::DmabufProtocolState;
 use crate::drm_output::{FrameState, OutputCompositor};
 use crate::frame_stats::{stats_path, FrameStats};
 use crate::grab::edges_from_xdg;
 use crate::input::{CompositorInputEvent, PressState, BTN_LEFT};
 use crate::ipc_server::IpcServer;
 use crate::layout;
+use crate::lock::LockManager;
 use crate::protocols::{surface_logical_size, ProtocolsState};
 use crate::shortcuts::{ShortcutMap, SuperTap};
 use crate::surface::{Layer, SurfaceRole, SurfaceState as ModelSurface};
@@ -248,7 +250,7 @@ impl ClientData for ServerClientData {
 /// para inserir clientes de teste (`insert_client`).
 pub struct ServerState {
     /// Handle do display (para `insert_client` e novos globais).
-    display_handle: DisplayHandle,
+    pub(crate) display_handle: DisplayHandle,
     /// O modelo puro da Fase 10 (compartilhado com o shell).
     pub(crate) compositor: Rc<RefCell<Compositor>>,
     /// Estado do `wl_compositor`.
@@ -365,7 +367,7 @@ pub struct ServerState {
     /// Backend gráfico (EGL + GLES) para apresentar quadros,
     /// se a sessão tem GPU. `None` sem GPU (a sessão local
     /// roda sem saída gráfica — ver `init_graphics`).
-    graphics: Option<EglBackend>,
+    pub(crate) graphics: Option<EglBackend>,
     /// Um `DrmCompositor` por saída com GPU, por nome do modelo.
     output_compositors: HashMap<String, OutputCompositor>,
     /// A sessão libseat está ativa (em primeiro plano)? `false`
@@ -433,6 +435,18 @@ pub struct ServerState {
     /// de workspace — ADR 0051; lógica em `animation.rs`,
     /// desligável pela config `animations`).
     pub(crate) animations: Animations,
+    /// Tela de bloqueio (interna com relógio+PAM e
+    /// `ext-session-lock-v1` — ADR 0052; lógica em
+    /// `lock.rs`/`pam.rs`).
+    pub(crate) lock: LockManager,
+    /// Protocolo `linux-dmabuf` (ADR 0052; lógica em
+    /// `dmabuf.rs` — o global só nasce com GPU).
+    pub(crate) dmabuf: DmabufProtocolState,
+    /// `wl_output` ligado por um cliente → nome da saída
+    /// (para a superfície de trava de protocolo saber em
+    /// que saída está; o Smithay não expõe o caminho
+    /// inverso).
+    pub(crate) bound_outputs: HashMap<wl_output::WlOutput, String>,
 }
 
 /// Tamanho lógico do cursor software (contorno), em px.
@@ -526,6 +540,9 @@ impl ServerState {
             ipc: IpcServer::new(),
             x11_surfaces: HashMap::new(),
             animations: Animations::default(),
+            lock: LockManager::new(display_handle),
+            dmabuf: DmabufProtocolState::new(),
+            bound_outputs: HashMap::new(),
         }
     }
 
@@ -643,6 +660,9 @@ impl ServerState {
     /// `sync_focus` (timer de 16 ms). Sem superfície sob o
     /// cursor, o foco não muda (clique no vazio não desfoca).
     pub fn apply_input(&mut self, event: CompositorInputEvent) {
+        // Toda entrada conta como atividade (trava por
+        // inatividade — ADR 0052).
+        self.note_activity();
         // Super+clique não é toque em Super (overview).
         if matches!(
             event,
@@ -653,31 +673,34 @@ impl ServerState {
         ) {
             self.super_tap.pointer_button();
         }
-        if let CompositorInputEvent::PointerButton {
-            button: BTN_LEFT,
-            state: PressState::Pressed,
-        } = event
-        {
-            let (x, y) = self.compositor.borrow().input().pointer();
-            // Clique na decoração SSD foca a dona da barra
-            // (a ação do botão é do `send_pointer_button`).
-            if let Some((window_id, _)) = self.decoration_hit(x, y) {
-                self.compositor.borrow_mut().focus_window(window_id);
-            }
-            match self
-                .surface_at(x, y)
-                .and_then(|(surface, _)| self.window_ids.get(&surface).copied())
+        // Travado, clique não foca janela escondida (ADR 0052).
+        if !self.is_locked() {
+            if let CompositorInputEvent::PointerButton {
+                button: BTN_LEFT,
+                state: PressState::Pressed,
+            } = event
             {
-                Some(window_id) => {
-                    log::debug!(
-                        "libinput: clique esquerdo em ({x:.0},{y:.0}) foca a janela {window_id}"
-                    );
+                let (x, y) = self.compositor.borrow().input().pointer();
+                // Clique na decoração SSD foca a dona da barra
+                // (a ação do botão é do `send_pointer_button`).
+                if let Some((window_id, _)) = self.decoration_hit(x, y) {
                     self.compositor.borrow_mut().focus_window(window_id);
                 }
-                None => {
-                    log::debug!(
-                        "libinput: clique esquerdo em ({x:.0},{y:.0}) sem janela sob o cursor"
+                match self
+                    .surface_at(x, y)
+                    .and_then(|(surface, _)| self.window_ids.get(&surface).copied())
+                {
+                    Some(window_id) => {
+                        log::debug!(
+                        "libinput: clique esquerdo em ({x:.0},{y:.0}) foca a janela {window_id}"
                     );
+                        self.compositor.borrow_mut().focus_window(window_id);
+                    }
+                    None => {
+                        log::debug!(
+                            "libinput: clique esquerdo em ({x:.0},{y:.0}) sem janela sob o cursor"
+                        );
+                    }
                 }
             }
         }
@@ -686,7 +709,7 @@ impl ServerState {
         // cursor só se mexia quando um cliente gerava dano.
         let old_pointer = self.compositor.borrow().input().pointer();
         self.compositor.borrow_mut().apply_input(event);
-        if matches!(event, CompositorInputEvent::PointerMotion { .. }) {
+        if !self.is_locked() && matches!(event, CompositorInputEvent::PointerMotion { .. }) {
             let new_pointer = self.compositor.borrow().input().pointer();
             if new_pointer != old_pointer {
                 if let Some(output) = self.primary_output_name() {
@@ -706,7 +729,8 @@ impl ServerState {
     /// contorno). Só na saída primária — o modelo de
     /// ponteiro é único (sem layout multi-monitor).
     fn cursor_elements(&self, output_name: &str) -> Vec<PolvoRenderElement> {
-        if self.cursor_hidden() {
+        // Travado: sem cursor sobre o relógio (ADR 0052).
+        if self.is_locked() || self.cursor_hidden() {
             return Vec::new();
         }
         if self.primary_output_name().as_deref() != Some(output_name) {
@@ -1063,6 +1087,16 @@ impl ServerState {
         drm_fd: Option<std::os::fd::OwnedFd>,
     ) -> Vec<DrmDeviceNotifier> {
         self.graphics = Some(egl);
+        // Com GPU, anuncia o linux-dmabuf (ADR 0052): device
+        // = dev_t do nó DRM aberto, formatos = os do renderer.
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(metadata) = std::fs::metadata(path) {
+                self.announce_dmabuf(metadata.rdev());
+            } else {
+                log::warn!("dmabuf: sem dev_t de {path}; global não anunciado");
+            }
+        }
         let outputs: Vec<crate::output::OutputState> = {
             let borrowed = self.compositor.borrow();
             borrowed
@@ -1256,6 +1290,12 @@ impl ServerState {
                 .get(&name)
                 .map(|o| o.scale_120 as f64 / 120.0)
                 .unwrap_or(1.0);
+            if self.is_locked() {
+                // Travado: só a trava desenha (relógio ou
+                // superfície do cliente de protocolo, sobre
+                // preto — ADR 0052). O plano já veio vazio.
+                self.push_lock_elements(&mut graphics.renderer, &name, scale, &mut elements);
+            }
             // Fantasmas de fecho logo abaixo do cursor
             // (silhueta desvanecendo — ADR 0051).
             self.push_ghost_elements(&plan, scale, &mut elements);
@@ -1350,6 +1390,13 @@ impl ServerState {
     /// posição do modelo, alfa 1, escala 1, sem fantasmas e
     /// sem janela de outro workspace/minimizada.
     pub fn render_plan_at(&self, output_name: &str, now: Instant) -> RenderPlan {
+        // Travado: plano vazio — janela nenhuma desenha (nem
+        // shell, nem fantasma), e nenhum frame callback sai
+        // para cliente escondido (ADR 0052). Quem desenha é
+        // `push_lock_elements`, no `present_frames`.
+        if self.is_locked() {
+            return RenderPlan::default();
+        }
         let scale = self
             .compositor
             .borrow()
@@ -1647,7 +1694,7 @@ impl ServerState {
     }
 
     /// Timestamp de entrada (ms desde a criação do servidor).
-    fn time_ms(&self) -> u32 {
+    pub(crate) fn time_ms(&self) -> u32 {
         self.started.elapsed().as_millis() as u32
     }
 
@@ -1883,6 +1930,20 @@ impl ServerState {
     /// cliente sem foco é indistinguível de uma tecla perdida
     /// (foi o que travou a prova de tecla da Fase 13).
     pub fn refresh_keyboard_focus(&mut self) {
+        // Travado: o foco sai das janelas (interna: ninguém;
+        // protocolo: a superfície de trava) e o reparo/grude
+        // X11 não roda — o modelo fica como estava para o
+        // desbloqueio devolver o foco (ADR 0052).
+        if self.is_locked() {
+            let focus = self.locked_keyboard_focus();
+            if focus != self.keyboard_focus_surface() {
+                let serial = SERIAL_COUNTER.next_serial();
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.set_focus(self, focus, serial);
+                }
+            }
+            return;
+        }
         let focus = self.focused_window_surface();
         // Repara o foco do MODELO quando a janela focada morreu
         // sem aviso do XWM (Ciclo 4): o `focused_window_surface`
@@ -2063,6 +2124,15 @@ impl ServerState {
         x: f64,
         y: f64,
     ) -> Option<(wl_surface::WlSurface, Point<f64, Logical>)> {
+        // Travado: o ponteiro só alcança a superfície de
+        // trava de protocolo (na interna, ninguém — ADR
+        // 0052). Janela escondida não recebe clique.
+        if self.is_locked() {
+            let output = self.primary_output_name()?;
+            return self
+                .protocol_lock_surface(&output)
+                .map(|surface| (surface, Point::from((0.0, 0.0))));
+        }
         // Sobre a decoração SSD não há superfície do
         // cliente: o ponteiro está na barra/bordas nossas.
         if self.decoration_hit(x, y).is_some() {
@@ -2122,9 +2192,11 @@ impl ServerState {
 
     /// Envia um botão do ponteiro ao cliente focado.
     pub fn send_pointer_button(&mut self, button: u32, state: PressState) {
-        // Clique na decoração SSD é do compositor (botões,
-        // arrastar pela barra, bordas): nunca vai ao cliente.
-        if self.decoration_button(button, state) {
+        // Travado: nada de decoração SSD (janela escondida);
+        // o botão vai para a superfície de trava de
+        // protocolo pelo foco do ponteiro, ou para ninguém
+        // na trava interna (ADR 0052).
+        if !self.is_locked() && self.decoration_button(button, state) {
             return;
         }
         let Some(pointer) = self.seat.get_pointer() else {
@@ -2457,6 +2529,20 @@ impl CompositorHandler for ServerState {
     }
 
     fn commit(&mut self, surface: &wl_surface::WlSurface) {
+        // Superfície de trava de protocolo: não vive no
+        // modelo de janelas; o commit só marca dano na saída
+        // dela para o quadro da trava sair (ADR 0052).
+        if let Some(output) = self.lock_surface_output(surface) {
+            let size = self
+                .compositor
+                .borrow()
+                .outputs()
+                .get(&output)
+                .map(|o| o.logical_size())
+                .unwrap_or((1920, 1080));
+            self.damage_output(&output, (0, 0, size.0 as i32, size.1 as i32));
+            return;
+        }
         let Some(id) = self.surface_ids.get(surface).copied() else {
             // Superfície sem registro (ex.: subsuperfície antes
             // do `new_subsurface`, ou superfície destruída): o
@@ -3159,7 +3245,15 @@ impl ShmHandler for ServerState {
     }
 }
 
-impl OutputHandler for ServerState {}
+impl OutputHandler for ServerState {
+    fn output_bound(&mut self, output: Output, wl_output: wl_output::WlOutput) {
+        // Mapa wl_output → nome da saída, para a superfície
+        // de trava de protocolo (ADR 0052). Entradas mortas
+        // são limpas aqui mesmo.
+        self.bound_outputs.retain(|bound, _| bound.is_alive());
+        self.bound_outputs.insert(wl_output, output.name());
+    }
+}
 
 impl BufferHandler for ServerState {
     fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
@@ -3573,6 +3667,8 @@ smithay::delegate_viewporter!(ServerState);
 smithay::delegate_xdg_activation!(ServerState);
 smithay::delegate_primary_selection!(ServerState);
 smithay::delegate_cursor_shape!(ServerState);
+smithay::delegate_session_lock!(ServerState);
+smithay::delegate_dmabuf!(ServerState);
 
 /// Harness de teste compartilhado com os testes de
 /// `window_ops.rs` (mesmo cliente in-process).

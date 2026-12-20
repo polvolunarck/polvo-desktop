@@ -1,0 +1,8 @@
+#%PAM-1.0
+# Tela de bloqueio do compositor próprio (ADR 0052).
+# Autenticação igual à do login: senha do usuário via
+# common-auth (pam_unix + atraso anti-força-bruta), conta
+# via common-account. Sem este arquivo o compositor cai
+# para o serviço "login" — nunca para o "other".
+auth     include  common-auth
+account  include  common-account

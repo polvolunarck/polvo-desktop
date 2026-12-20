@@ -13,7 +13,6 @@ use polvo_config::Config;
 use polvo_core::Result;
 use polvo_ipc::{Action, Event, NiriClient, Window, WindowManager, Workspace, WorkspaceReference};
 use polvo_renderer::{Renderer, Scene};
-use polvo_session::LogindSession;
 use polvo_system::audio::{Audio, AudioSnapshot};
 use polvo_system::bluetooth::{BlueZ, BluetoothSnapshot};
 use polvo_system::brightness::{self, BrightnessSnapshot};
@@ -42,8 +41,11 @@ pub enum OverlayKind {
     About,
     /// Central de notificações (Fase 6).
     Notifications,
-    /// Tela de bloqueio (Fase 6).
-    LockScreen,
+    // NÃO há overlay de bloqueio: o da Fase 6 era falso
+    // (só sinalizava o logind, sem senha nem trava — ver
+    // DESENHO da Fase 35). Quem trava de verdade é o
+    // compositor (relógio+PAM, ADR 0052) ou, na sessão
+    // Niri, o swaylock lançado pelo `run()`.
 }
 
 /// O que precisa redesenhar nesta iteração.
@@ -78,11 +80,13 @@ pub struct Shell {
     /// Central de notificações (Fase 6): centro compartilhado com
     /// o servidor D-Bus (`start_notification_server`).
     pub notifications: std::sync::Arc<NotificationService>,
-    /// Resultado da última ação das configurações rápidas (ou do
-    /// bloqueio), exibido no rodapé do overlay.
+    /// Resultado da última ação das configurações rápidas,
+    /// exibido no rodapé do overlay.
     pub quick_status: Option<String>,
-    /// Erro do desbloqueio, exibido na tela de bloqueio.
-    pub lock_status: Option<String>,
+    /// Pedido de trava pendente (botão Bloquear): o
+    /// compositor embutido consome no tick e trava com o
+    /// relógio; o `run()` standalone lança o swaylock.
+    lock_requested: bool,
     watcher: Option<SystemWatcher>,
     /// Último conteúdo lido do config.toml (recarrega ao vivo).
     config_text: Option<String>,
@@ -139,7 +143,7 @@ impl Shell {
             brightness: BrightnessSnapshot::unavailable(),
             notifications: std::sync::Arc::new(NotificationService::new()),
             quick_status: None,
-            lock_status: None,
+            lock_requested: false,
             watcher: None,
             config_text,
             last_config_check: Instant::now(),
@@ -557,9 +561,6 @@ impl Shell {
             self.overview.query.clear();
             self.overview.selected = 0;
         }
-        if kind == OverlayKind::LockScreen {
-            self.lock_status = None;
-        }
         self.overlay = Some(kind);
         self.overlay_request = Some(kind);
         self.dirty.overlay = true;
@@ -852,35 +853,29 @@ impl Shell {
         }
     }
 
-    /// Bloqueia a sessão via logind e abre a tela de bloqueio.
-    /// Sem logind, não abre a tela (não finge bloqueio).
+    /// Pede a trava real da tela (botão Bloquear). O shell
+    /// NÃO desenha tela de bloqueio: quem trava é o
+    /// compositor próprio (relógio + PAM, ADR 0052 — consome
+    /// o pedido no tick da sessão local) ou, no `run()`
+    /// standalone sobre o Niri, o swaylock (ext-session-lock
+    /// com PAM). Sem nenhum dos dois, o pedido vira erro
+    /// visível nas configurações rápidas, nunca um overlay
+    /// que finge bloquear.
     pub fn lock_session(&mut self) {
-        match LogindSession::current().and_then(|s| s.lock()) {
-            Ok(()) => {
-                log::info!("sessão bloqueada (logind)");
-                self.open_overlay(OverlayKind::LockScreen);
-            }
-            Err(e) => {
-                self.quick_status = Some(format!("não foi possível bloquear ({e})"));
-                self.dirty.overlay = true;
-            }
-        }
+        self.lock_requested = true;
+        self.close_overlay();
     }
 
-    /// Desbloqueia a sessão via logind. Sucesso fecha a tela;
-    /// recusa do logind mantém a tela com o erro real.
-    pub fn unlock_session(&mut self) {
-        match LogindSession::current().and_then(|s| s.unlock()) {
-            Ok(()) => {
-                log::info!("sessão desbloqueada (logind)");
-                self.lock_status = None;
-                self.close_overlay();
-            }
-            Err(e) => {
-                self.lock_status = Some(format!("não foi possível desbloquear: {e}"));
-                self.dirty.overlay = true;
-            }
-        }
+    /// Consome o pedido de trava pendente, se houver.
+    pub fn take_lock_request(&mut self) -> bool {
+        std::mem::take(&mut self.lock_requested)
+    }
+
+    /// Registra que a trava não pôde ser feita (o `run()`
+    /// standalone sem swaylock disponível).
+    pub fn lock_failed(&mut self, reason: &str) {
+        self.quick_status = Some(format!("não foi possível bloquear ({reason})"));
+        self.dirty.overlay = true;
     }
 
     /// Logout: pede ao Niri para sair (com a confirmação dele).
@@ -926,7 +921,6 @@ impl Shell {
             }
             Some(OverlayKind::QuickSettings) => self.quick_settings_scene(),
             Some(OverlayKind::Notifications) => self.notifications_scene(),
-            Some(OverlayKind::LockScreen) => self.lock_scene(),
             Some(OverlayKind::About) => about_scene(&self.theme, self.width()),
             None => Scene::new(),
         }
@@ -981,41 +975,6 @@ impl Shell {
             }
         }
     }
-
-    /// Cena da tela de bloqueio (Fase 6): relógio + estado. O
-    /// desbloqueio é o `Unlock()` do logind (`unlock_session`).
-    pub fn lock_scene(&self) -> Scene {
-        use polvo_renderer::{Rect, TextStyle};
-        let mut scene = Scene::new();
-        let width = self.width();
-        scene.fill_rect(Rect::new(0, 0, width, 600), self.theme.overlay_bg, 0);
-        let title = TextStyle::new(28.0, self.theme.card_text).bold();
-        scene.text(&self.clock.now().format_datetime(), 24, 100, title, None);
-        scene.text(
-            "Sessão bloqueada",
-            24,
-            160,
-            TextStyle::new(20.0, self.theme.card_text),
-            None,
-        );
-        scene.text(
-            "Enter ou clique para desbloquear",
-            24,
-            200,
-            TextStyle::new(14.0, self.theme.card_text_dim),
-            None,
-        );
-        if let Some(status) = &self.lock_status {
-            scene.text(
-                status,
-                24,
-                240,
-                TextStyle::new(14.0, self.theme.danger),
-                None,
-            );
-        }
-        scene
-    }
 }
 
 /// Cena "Sobre" — informação real do binário.
@@ -1033,7 +992,7 @@ pub fn about_scene(theme: &Theme, width: u32) -> Scene {
         None,
     );
     scene.text(
-        "Shell — Fase 6 (painel, dock, overview, grade, busca, configurações rápidas, notificações, bloqueio).",
+        "Shell — painel, dock, overview, grade, busca, configurações rápidas e notificações.",
         24,
         96,
         TextStyle::new(14.0, theme.card_text_dim),

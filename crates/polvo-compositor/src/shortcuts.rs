@@ -58,6 +58,9 @@ pub enum ShortcutAction {
     MoveWindowPrevious,
     /// Mover a janela focada ao workspace seguinte, seguindo.
     MoveWindowNext,
+    /// Travar a tela (Super+L — tela de bloqueio com o
+    /// relógio, ADR 0052).
+    Lock,
 }
 
 /// Toque em Super (pressionar e soltar sem outra tecla nem
@@ -216,6 +219,7 @@ impl ShortcutMap {
             ShortcutAction::MoveWindowNext,
             &mut warnings,
         );
+        add(&config.lock, ShortcutAction::Lock, &mut warnings);
         map.overview_tap = config.overview_tap;
         (map, warnings)
     }

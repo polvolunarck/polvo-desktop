@@ -35,3 +35,8 @@ id_ed25519*
 
 # Cargo.lock é versionado de propósito: o workspace produz binários
 # e o lock mantém os builds reproduzíveis.
+
+# Fonte do relógio: o .ttf é gerado (make-clock-font.py) e
+# embutido via PolvoClock.ttf.b64 (texto) — binário não
+# sobe pelo push de snapshot do GitHub.
+/assets/fonts/PolvoClock.ttf

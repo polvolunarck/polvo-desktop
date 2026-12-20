@@ -207,8 +207,12 @@ fn run_local_session() -> ExitCode {
     println!(
         "polvo-compositor: autostart: {autostart_spawned} cliente(s) lançado(s) (polvo-shell + foot; POLVO_COMPOSITOR_NO_AUTOSTART=1 desliga)"
     );
+    // Tela de bloqueio ligada ao logind (ADR 0052): sinal
+    // Lock trava, LockedHint avisa o sistema. Só aqui, no
+    // caminho real da sessão.
+    session.state_mut().enable_logind_lock();
     println!(
-        "polvo-compositor: rodando (Super+Q ou Ctrl+Alt+Backspace para sair; SIGINT/SIGTERM também)..."
+        "polvo-compositor: rodando (Super+Q ou Ctrl+Alt+Backspace para sair; SIGINT/SIGTERM também; Super+L trava a tela)..."
     );
     match session.run(None) {
         Ok(()) => {

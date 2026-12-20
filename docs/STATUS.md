@@ -1,10 +1,11 @@
 # STATUS — Polvo Desktop
 
-Atualizado: 2026-12-20 -03 (compositor próprio com
-animações simples e baratas — ADR 0051 e seção no fim
-deste arquivo; antes: workspaces dinâmicos/overview IPC
-ADR 0050, layout flutuante/snap/atalhos ADR 0048 e
-protocolos ADR 0049; código-fonte
+Atualizado: 2026-12-20 -03 (compositor próprio com tela
+de bloqueio real com relógio + dmabuf — ADR 0052 e seção
+no fim deste arquivo; antes: animações ADR 0051,
+workspaces dinâmicos/overview IPC ADR 0050, layout
+flutuante/snap/atalhos ADR 0048 e protocolos ADR 0049;
+código-fonte
 publicado em https://github.com/polvolunarck/polvo-desktop;
 Fase 36 fechada na VM e Fase 37 preparada localmente,
 ainda não enviada. Histórico das fases anteriores
@@ -4469,3 +4470,67 @@ fantasma) — sem QEMU/GPU neste host. Conteúdo da janela
 fechada não é preservado no fantasma (silhueta), título
 da barra fora do fantasma e fantasma na frente das
 janelas, não na posição exata de empilhamento.
+
+## Compositor: tela de bloqueio com relógio + dmabuf (2026-12-20)
+
+Última etapa da lista, autorizada pelo usuário em
+2026-12-20 11:46 -03. ADR 0052
+(`docs/decisions/0052-tela-bloqueio-relogio-dmabuf-compositor.md`).
+
+- **Trava real no compositor próprio, duas vias um estado
+  só** (`lock.rs`): interna com o relógio aprovado na
+  Fase 35 (preto sólido, `HH:MM:SS` gigante a ~80% da
+  largura, branco quente, segundos cinza apagado,
+  dois-pontos de quadradinhos coral, campo de senha em
+  pílula só ao digitar) e `ext-session-lock-v1` para
+  cliente de trava externo (gtklock). Travado: plano de
+  render vazio, sem foco nas janelas, ponteiro sem
+  alcançar cliente, grabs cancelados, atalho nenhum
+  funciona (nem sair).
+- **Autenticação PAM** (`pam.rs`, FFI direto na
+  `libpam.so.0`, sem crate nova; serviço
+  `polvo-compositor` em `packaging/pam.d/`, reserva
+  `login`): thread separada, senha zeroizada, erro
+  genérico sem motivo, nada de senha/hash em log. Testes
+  com autenticador falso, nunca PAM real.
+- **Fonte:** subset só-dígitos da Noto Sans Condensed
+  Black (a do mock), 3,2 KB OFL família "Polvo Clock",
+  versionada em texto (`.ttf.b64`) e embutida no binário
+  pelo `build.rs`; falha de carga cai para a sans
+  negrito do sistema com aviso. Relógio repinta
+  1×/s com dano só no retângulo dele; sem mudança, nenhum
+  quadro.
+- **Como trava:** `Super+L` (configurável em
+  `[shortcuts] lock`), inatividade (`[lock]
+  idle_timeout_seconds`, padrão 300, 0 desliga), botão
+  Bloquear do shell e sinal `Lock` do logind
+  (`SetLockedHint` ao travar/destravar; sinal `Unlock`
+  não é honrado — desbloquear exige a senha).
+- **Overlay falso do shell removido:** botão Bloquear
+  pede a trava real (compositor embutido consome no tick;
+  standalone no Niri lança `swaylock -c 000000` ou mostra
+  o erro). Nenhum caminho finge bloquear.
+- **dmabuf ligado** (`dmabuf.rs`): global
+  `zwp_linux_dmabuf_v1` só com GPU, formatos do renderer,
+  importação testada por buffer (falha = erro do
+  protocolo, cliente cai para shm). Sem tranche de
+  scanout/direct scanout ainda.
+
+**Provado em teste automatizado:** travar esconde
+janelas e bloqueia tecla/clique/atalho de sair, senha
+errada mantém travado, certa destrava e devolve
+plano/foco, `Super+L`, inatividade (e 0 nunca),
+protocolo com `locked`/configure/foco/destravar e
+recusa com a interna ativa, dmabuf ausente sem GPU,
+cores do relógio por pixel e visual conferido contra o
+mock. 476 testes aprovados nas duas toolchains (stable
+1.100.1 e Rust 1.85.1; eram 461), clippy
+`--all-targets -D warnings` e `fmt --check` limpos nas
+duas.
+
+**NÃO provado:** PAM real, quadro da trava na
+VM/hardware (tamanho na tela dele, ç/acentos em ABNT2
+real, segundo monitor, suspender e voltar travado),
+gtklock real contra o protocolo, dmabuf com cliente
+real no Ironlake/llvmpipe, logind real
+(sinal/`LockedHint`) e swaylock na sessão Niri.

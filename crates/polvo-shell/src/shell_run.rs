@@ -438,6 +438,22 @@ pub fn run() -> Result<()> {
         }
         // --- Lógica do shell (IPC, relógio, indicadores, catálogo).
         let dirty = shell.tick();
+        // --- Trava pedida (botão Bloquear): standalone sobre
+        // o Niri, quem trava de verdade é o swaylock
+        // (ext-session-lock + PAM, fundo preto). Sem ele, o
+        // erro aparece — nada de overlay falso (ADR 0052).
+        if shell.take_lock_request() {
+            match std::process::Command::new("swaylock")
+                .args(["-c", "000000"])
+                .spawn()
+            {
+                Ok(_) => log::info!("tela travada (swaylock)"),
+                Err(e) => {
+                    log::warn!("swaylock não lançou ({e})");
+                    shell.lock_failed(&format!("swaylock indisponível: {e}"));
+                }
+            }
+        }
         // --- Abrir/fechar overlay.
         if let Some(kind) = shell.take_overlay_request() {
             if overlay.as_ref().map(|(k, _)| *k) != Some(kind) {
@@ -633,9 +649,6 @@ fn handle_overlay_click(
                 NotificationHit::None => shell.close_overlay(),
             }
         }
-        OverlayKind::LockScreen => {
-            shell.unlock_session();
-        }
         OverlayKind::About => {
             shell.close_overlay();
         }
@@ -664,7 +677,6 @@ fn handle_overlay_key(shell: &mut Shell, kind: OverlayKind, key: Key) {
                     shell.close_overlay();
                 }
             }
-            OverlayKind::LockScreen => shell.unlock_session(),
             OverlayKind::QuickSettings | OverlayKind::Notifications | OverlayKind::About => {
                 shell.close_overlay()
             }
@@ -1120,21 +1132,11 @@ mod tests {
         assert!(!texts.iter().any(|t| t.contains("Fase 6")));
         // Toggles sem serviço não disparam ação (hit-test vazio).
         assert!(shell.quick_settings_hit(500, 100).is_none());
-        // Central de notificações vazia + tela de bloqueio.
+        // Central de notificações vazia. (Tela de bloqueio
+        // NÃO é overlay do shell — ADR 0052.)
         shell.open_overlay(OverlayKind::Notifications);
         let center_scene = shell.overlay_scene(&mut r);
         assert!(!center_scene.commands.is_empty());
-        shell.open_overlay(OverlayKind::LockScreen);
-        let lock = shell.overlay_scene(&mut r);
-        let lock_texts: Vec<String> = lock
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                polvo_renderer::DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(lock_texts.iter().any(|t| t == "Sessão bloqueada"));
         shell.open_overlay(OverlayKind::About);
         let about = shell.overlay_scene(&mut r);
         assert!(!about.commands.is_empty());
@@ -1170,14 +1172,12 @@ mod tests {
             .contains("indisponível"));
         shell.apply_quick_action(QuickAction::CyclePowerProfile);
         assert!(shell.quick_status.as_deref().unwrap().contains("falhou"));
-        // Bloqueio sem logind: não abre a tela (não finge bloqueio).
+        // Bloqueio: vira pedido de trava real (compositor ou
+        // swaylock consomem), sem overlay nenhum.
         shell.apply_quick_action(QuickAction::Lock);
         assert!(shell.overlay.is_none());
-        assert!(shell
-            .quick_status
-            .as_deref()
-            .unwrap()
-            .contains("não foi possível bloquear"));
+        assert!(shell.take_lock_request());
+        assert!(!shell.take_lock_request());
         // Logout sem Niri: registra o erro, não encerra nada.
         shell.apply_quick_action(QuickAction::Logout);
         assert!(shell
@@ -1185,9 +1185,6 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("não foi possível sair"));
-        // Desbloqueio sem logind: o erro fica na tela de bloqueio.
-        shell.unlock_session();
-        assert!(shell.lock_status.is_some());
     }
 
     #[test]

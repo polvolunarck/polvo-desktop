@@ -430,6 +430,10 @@ impl LocalSession {
             // Fase 28: recolhe filho do autostart que morreu
             // (log alto, sem relançar e sem derrubar a sessão).
             autostart::reap(&mut autostart_reap.borrow_mut());
+            // Tela de bloqueio (ADR 0052): autenticação,
+            // inatividade, relógio 1×/s, pedidos do shell e
+            // do logind — antes do foco/quadro do tick.
+            state.tick_lock();
             state.sync_focus();
             let _ = state.present_frames();
             state.flush_clients();

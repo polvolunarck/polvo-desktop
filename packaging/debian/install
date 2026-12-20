@@ -13,3 +13,8 @@ packaging/session/niri-polvo.kdl usr/share/polvo-desktop
 packaging/session/polvo.desktop usr/share/wayland-sessions
 packaging/session/polvo-compositor.desktop usr/share/wayland-sessions
 packaging/config-example/config.toml.example usr/share/polvo-desktop
+# Tela de bloqueio do compositor (ADR 0052): serviço PAM e a
+# licença da fonte do relógio (a fonte em si vai embutida
+# no binário — subset só-dígitos OFL, ver assets/fonts/).
+packaging/pam.d/polvo-compositor etc/pam.d
+assets/fonts/LICENSE-OFL.txt usr/share/doc/polvo-desktop

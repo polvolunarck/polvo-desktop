@@ -37,6 +37,28 @@ pub struct Config {
     /// Atalhos de teclado do compositor próprio (seção
     /// `[shortcuts]`; o compositor lê via `ShortcutMap`).
     pub shortcuts: ShortcutsConfig,
+    /// Tela de bloqueio do compositor próprio (seção `[lock]`;
+    /// ADR 0052).
+    pub lock: LockConfig,
+}
+
+/// Tela de bloqueio do compositor próprio (ADR 0052): relógio
+/// gigante em fundo preto, desbloqueio pela senha (PAM).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockConfig {
+    /// Segundos de inatividade (sem tecla nem ponteiro) até
+    /// travar sozinho. Padrão 300 (5 min); 0 desliga a trava
+    /// automática (o atalho continua valendo).
+    pub idle_timeout_seconds: u32,
+}
+
+impl Default for LockConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_seconds: 300,
+        }
+    }
 }
 
 /// Atalhos de teclado do compositor próprio, no formato
@@ -86,6 +108,9 @@ pub struct ShortcutsConfig {
     /// Toque em Super (pressionar e soltar sem outra tecla)
     /// alterna o overview do shell (ADR 0050).
     pub overview_tap: bool,
+    /// Travar a tela (tela de bloqueio do compositor, ADR
+    /// 0052). Vazio desliga o atalho.
+    pub lock: String,
 }
 
 impl Default for ShortcutsConfig {
@@ -106,6 +131,7 @@ impl Default for ShortcutsConfig {
             move_window_previous: "Ctrl+Alt+Shift+Left".to_string(),
             move_window_next: "Ctrl+Alt+Shift+Right".to_string(),
             overview_tap: true,
+            lock: "Super+L".to_string(),
         }
     }
 }
@@ -122,6 +148,7 @@ impl Default for Config {
             dock_size: 64,
             accent: "teal".to_string(),
             shortcuts: ShortcutsConfig::default(),
+            lock: LockConfig::default(),
         }
     }
 }
@@ -247,6 +274,20 @@ mod tests {
         assert_eq!(cfg.theme, "light");
         assert!(cfg.animations); // padrão preservado
         assert_eq!(cfg.panel_height, 32);
+        // Bloqueio: padrão Super+L + travar após 5 min parado.
+        assert_eq!(cfg.shortcuts.lock, "Super+L");
+        assert_eq!(cfg.lock.idle_timeout_seconds, 300);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_lock_section() {
+        let cfg = Config::from_str(
+            "[shortcuts]\nlock = \"Ctrl+Alt+L\"\n[lock]\nidle_timeout_seconds = 0\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.shortcuts.lock, "Ctrl+Alt+L");
+        assert_eq!(cfg.lock.idle_timeout_seconds, 0);
         cfg.validate().unwrap();
     }
 
