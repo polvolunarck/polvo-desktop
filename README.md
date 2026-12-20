@@ -25,8 +25,11 @@ O projeto tem duas gerações que coexistem:
   Smithay, com backend DRM/KMS/GBM/EGL, libinput, libseat, XWayland,
   seleção X11↔Wayland e sessão própria no seletor de login. Layout
   flutuante estilo GNOME: janela centralizada, mover/redimensionar
-  Wayland e X11, snap nas bordas, maximizar/tela cheia/minimizar e
-  atalhos configuráveis (seção `[shortcuts]` da config). Ele é uma
+  Wayland e X11, snap nas bordas, maximizar/tela cheia/minimizar,
+  atalhos configuráveis (seção `[shortcuts]` da config), decoração
+  do servidor (xdg-decoration, com CSD respeitado), escala
+  fracionária com viewporter, xdg-activation, seleção primária
+  entre clientes Wayland e cursor-shape. Ele é uma
   opção experimental e não substitui o GNOME como sessão padrão atual
   do Polvo OS nem remove a sessão sobre Niri.
 

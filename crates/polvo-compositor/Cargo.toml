@@ -24,6 +24,9 @@ polvo-session = { path = "../polvo-session" }
 # `LocalWindowManager` (o shell não depende do compositor —
 # o sentido é compositor -> shell, sem ciclo).
 polvo-shell = { path = "../polvo-shell" }
+# Título da barra SSD rasterizado com o motor de texto
+# próprio (cache por título/foco/largura — ver decoration.rs).
+polvo-text = { path = "../polvo-text" }
 smithay.workspace = true
 drm.workspace = true
 gbm.workspace = true

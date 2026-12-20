@@ -22,6 +22,7 @@
 //! ação vem de atalho — `handle_key` sincroniza no fim).
 
 use smithay::input::pointer::Focus;
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationProtocolMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::{wl_output, wl_seat, wl_surface};
 use smithay::utils::{Point, Rectangle, Serial, Size};
@@ -29,6 +30,7 @@ use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
 use smithay::xwayland::xwm::{X11Surface, X11Window};
 
+use crate::decoration::DecorationMode;
 use crate::grab::WaylandMoveResizeGrab;
 use crate::input::{CompositorInputEvent, PressState, KEY_LEFTALT, KEY_RIGHTALT};
 use crate::layout::{self, Edges, Rect};
@@ -187,9 +189,30 @@ impl ServerState {
         };
         let work = self.work_area_for_window(window_id);
         let visible = self.window_visible(window_id);
+        // Com SSD a geometria do modelo é o quadro externo:
+        // o cliente recebe o tamanho do CONTEÚDO (quadro
+        // menos a barra) e o modo negociado vai no mesmo
+        // configure. Sem objeto de decoração, modo `None`.
+        let bar = self.titlebar_height(window_id);
+        let decoration_mode = self.decoration_mode(&wl_surface).map(|mode| match mode {
+            DecorationMode::ServerSide => DecorationProtocolMode::ServerSide,
+            DecorationMode::ClientSide => DecorationProtocolMode::ClientSide,
+        });
         toplevel.with_pending_state(|state| {
-            state.size = Some(Size::from((geometry.2.max(0), geometry.3.max(0))));
-            state.bounds = Some(Size::from((work.2.max(0), work.3.max(0))));
+            state.size = Some(Size::from((geometry.2.max(0), (geometry.3 - bar).max(0))));
+            state.bounds = Some(Size::from((work.2.max(0), (work.3 - bar).max(0))));
+            state.decoration_mode = decoration_mode;
+            // Capacidades que o compositor de fato honra
+            // (botões da decoração do cliente dependem disto).
+            state
+                .capabilities
+                .set(xdg_toplevel::WmCapabilities::Maximize);
+            state
+                .capabilities
+                .set(xdg_toplevel::WmCapabilities::Fullscreen);
+            state
+                .capabilities
+                .set(xdg_toplevel::WmCapabilities::Minimize);
             let set = |state: &mut smithay::wayland::shell::xdg::ToplevelState,
                        flag: xdg_toplevel::State,
                        on: bool| {
@@ -245,16 +268,20 @@ impl ServerState {
         if let Some(id) = surface_id {
             self.damage_surface(id);
         }
+        self.damage_window_frame(window_id);
         self.compositor
             .borrow_mut()
             .set_window_geometry(window_id, rect);
         if let Some(id) = surface_id {
+            // Com SSD o conteúdo fica abaixo da barra.
+            let bar = self.titlebar_height(window_id);
             self.compositor
                 .borrow_mut()
                 .surfaces_mut()
-                .set_position(id, rect.0, rect.1);
+                .set_position(id, rect.0, rect.1 + bar);
             self.damage_surface(id);
         }
+        self.damage_window_frame(window_id);
         // Cliente X11: o X reposiciona de verdade.
         if let Some(x11) = self.x11_surface_for_window(window_id) {
             let xrect = Rectangle::new(Point::from((rect.0, rect.1)), Size::from((rect.2, rect.3)));
@@ -341,6 +368,7 @@ impl ServerState {
         {
             self.damage_surface(id);
         }
+        self.damage_window_frame(window_id);
         self.compositor
             .borrow_mut()
             .set_window_minimized(window_id, true);
@@ -357,6 +385,7 @@ impl ServerState {
         }
         // focus_window desminimiza e traz para a frente.
         self.compositor.borrow_mut().focus_window(window_id);
+        self.damage_window_frame(window_id);
         if let Some(id) = self
             .wl_surface_for_window(window_id)
             .and_then(|s| self.surface_ids.get(&s).copied())
@@ -643,6 +672,24 @@ impl ServerState {
             log::warn!("move/resize de superfície que não é a do clique; ignorado");
             return;
         }
+        self.begin_move_resize_grab(window_id, edges, start_data, serial);
+    }
+
+    /// Núcleo do grab de mover/redimensionar, compartilhado
+    /// entre o pedido do cliente (`xdg_toplevel.move`/
+    /// `resize`, já validado) e o arrasto pela decoração
+    /// SSD (barra/bordas, ver `decoration.rs`).
+    pub(crate) fn begin_move_resize_grab(
+        &mut self,
+        window_id: u64,
+        edges: Option<Edges>,
+        start_data: smithay::input::pointer::GrabStartData<Self>,
+        serial: Serial,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let wl_surface = self.wl_surface_for_window(window_id);
         let Some(window) = self.compositor.borrow().windows().get(window_id).cloned() else {
             return;
         };
@@ -686,15 +733,22 @@ impl ServerState {
                 }
             }
         }
-        // Mínimo/máximo declarados pelo cliente.
-        let (min_size, max_size) = with_states(&wl_surface, |states| {
-            let mut guard = states.cached_state.get::<SurfaceCachedState>();
-            let cached = guard.current();
-            (
-                (cached.min_size.w, cached.min_size.h),
-                (cached.max_size.w, cached.max_size.h),
-            )
-        });
+        // Mínimo/máximo declarados pelo cliente (o mínimo
+        // soma a barra SSD: o grab mexe no quadro externo).
+        let (mut min_size, max_size) = match &wl_surface {
+            Some(wl_surface) => with_states(wl_surface, |states| {
+                let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                let cached = guard.current();
+                (
+                    (cached.min_size.w, cached.min_size.h),
+                    (cached.max_size.w, cached.max_size.h),
+                )
+            }),
+            None => ((0, 0), (0, 0)),
+        };
+        if min_size.1 > 0 {
+            min_size.1 += self.titlebar_height(window_id);
+        }
         // A janela arrastada é a focada e fica na frente.
         self.compositor.borrow_mut().focus_window(window_id);
         let grab = WaylandMoveResizeGrab::new(
@@ -848,11 +902,13 @@ impl ServerState {
         if window.placement != Placement::Floating {
             return;
         }
+        // O buffer é o conteúdo: com SSD o quadro externo
+        // soma a barra à altura.
         let rect = (
             window.geometry.0,
             window.geometry.1,
             width as i32,
-            height as i32,
+            height as i32 + self.titlebar_height(window_id),
         );
         if rect != window.geometry && width > 0 && height > 0 {
             self.compositor

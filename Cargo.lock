@@ -1570,6 +1570,7 @@ dependencies = [
  "polvo-ipc",
  "polvo-session",
  "polvo-shell",
+ "polvo-text",
  "polvo-wayland",
  "smithay",
  "wayland-client",

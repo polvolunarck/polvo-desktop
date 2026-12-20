@@ -4284,3 +4284,59 @@ hardware; não declarar funcionando no alvo antes disso.
 Fora de escopo mantido: animações, tela de bloqueio,
 dmabuf, xdg-decoration/fractional-scale/viewporter,
 tiling, layout multi-monitor.
+
+## Compositor: protocolos — decoração, escala fracionária e extras (2026-12-20)
+
+Etapa do compositor próprio (ADR 0049), sobre a etapa de
+layout flutuante (ADR 0048). Sem ISO/release nova; só
+código no repo `polvo-desktop`. Tudo do Smithay 0.7.0
+pinado, sem dependência externa nova (feature `unstable`
+do `wayland-protocols` explícita; `polvo-text` interno
+para o título da barra).
+
+- **xdg-decoration (SSD):** cliente que cria o objeto e
+  não pede modo recebe barra do servidor (32 px, título,
+  botões minimizar/maximizar/fechar funcionais, arrastar
+  pela barra com snap, duplo clique maximiza, bordas
+  redimensionam); quem pede `client_side` é respeitado;
+  sem objeto, sem barra nossa (sem decoração dupla).
+  Geometria do modelo é o quadro externo; o `configure`
+  pede o conteúdo (quadro − barra). Render por
+  retângulos sólidos reusados + título em cache, sem
+  alocação da decoração por quadro.
+- **fractional-scale + viewporter:** escala preferida da
+  saída primária anunciada e atualizada quando muda;
+  tamanho lógico no modelo = destino do viewport ou
+  buffer/`buffer_scale`. Cliente sem os protocolos,
+  inalterado.
+- **Extras:** xdg-activation (token de uso único, 10 s,
+  foca restaurando e trocando de workspace),
+  primary-selection entre clientes Wayland (sem ponte
+  para o X11 — a decisão da Fase 21/ADR 0040 continua) e
+  cursor-shape sobre o cursor software (categorias de
+  forma + escondido; sem tema nem cursor de superfície
+  do cliente).
+- **Código novo fora do `server.rs`:** `decoration.rs` e
+  `protocols.rs`; `server.rs` só wiring.
+
+**Provado em teste automatizado** (cliente Wayland
+in-process): negociação SSD padrão/CSD/`unset_mode` com
+configure e posição do conteúdo, botões
+maximizar/restaurar/minimizar/fechar, arrasto pela barra
+com snap, duplo clique, resize pela borda, título
+rasterizado uma vez por título/foco/largura, escala
+fracionária anunciada (120) e atualizada (180), destino
+do viewport e `buffer_scale` como tamanho lógico com
+hit-test, ativação focando uma vez só (token reusado/
+fabricado ignorado), seleção primária oferecida e lida
+por outro cliente sem virar clipboard, cursor-shape
+mudando a forma e escondendo. Contagens e toolchains no
+relatório da etapa/ADR 0049.
+
+**NÃO provado:** VM e hardware real (barra na tela,
+botões com mouse real, foot/GTK/Chromium negociando
+SSD/CSD, escala fracionária em monitor real, forma do
+cursor visual) — sem QEMU/GPU neste host. Fora de escopo
+mantido: session-lock, dmabuf, menu de janela, tiling,
+multi-monitor; escala da saída ainda sem caminho de
+configuração em produção.

@@ -47,7 +47,10 @@ wayland-client = "0.31"
 # Fixado com `=` e declarado no workspace para travar a versão
 # TRANSITIVA exigida pelo wlr (0.32.13 exigiria Rust 1.86, acima do
 # 1.85.1 do Debian 13). O uso direto (xdg-shell) chega na Fase 4.
-wayland-protocols = { version = "=0.32.9", default-features = false, features = ["client", "staging"] }
+# "unstable" entra para o cliente de teste do compositor falar
+# xdg-decoration/primary-selection/cursor-shape (o Smithay já
+# habilitava a feature por unificação; explícito é melhor).
+wayland-protocols = { version = "=0.32.9", default-features = false, features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
 # Fase 3 (ver docs/decisions/0006-texto-cosmic-text.md e
 # 0007-gles-bindings.md). Texto: cosmic-text 0.14.2 é a versão mais

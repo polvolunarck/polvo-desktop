@@ -40,7 +40,12 @@
 //!   cliente Wayland define a seleção, o XWayland passa a
 //!   ser o dono do CLIPBOARD no X e serve as leituras dos
 //!   clientes X11 a partir da seleção Wayland corrente.
-//!   Primary NÃO é ponteado (não é anunciado).
+//!   A seleção primária existe entre clientes Wayland,
+//!   mas NÃO é ponteada para o X11 (ADR 0049).
+//! - Protocolos além do xdg/layer-shell (decoração SSD,
+//!   fractional-scale, viewporter, ativação, seleção
+//!   primária, cursor-shape) vivem em `protocols.rs` +
+//!   `decoration.rs` (ADR 0049); aqui só o wiring.
 //! - Buffers dmabuf não mapeiam tamanho (só no caminho do
 //!   renderer, quando o elemento é importado).
 
@@ -67,6 +72,7 @@ use smithay::backend::drm::DrmDeviceNotifier;
 use smithay::backend::input::{
     AxisRelativeDirection, AxisSource, ButtonState as BackendButtonState, KeyState,
 };
+use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::render_elements;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
@@ -75,6 +81,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab};
 use smithay::input::keyboard::{FilterResult, Keycode};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::input::pointer::{AxisFrame, ButtonEvent, Focus, GrabStartData, MotionEvent};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as SmithayMode, Output, PhysicalProperties, Scale, Subpixel};
@@ -96,6 +103,7 @@ use smithay::wayland::selection::data_device::{
     set_data_device_selection, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
     ServerDndGrabHandler,
 };
+use smithay::wayland::selection::primary_selection::set_primary_focus;
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::wlr_layer::{
     Layer as WlrLayer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellHandler,
@@ -117,6 +125,7 @@ use crate::frame_stats::{stats_path, FrameStats};
 use crate::grab::edges_from_xdg;
 use crate::input::{CompositorInputEvent, PressState, BTN_LEFT};
 use crate::layout;
+use crate::protocols::{surface_logical_size, ProtocolsState};
 use crate::shortcuts::ShortcutMap;
 use crate::surface::{Layer, SurfaceRole, SurfaceState as ModelSurface};
 use crate::window::Placement;
@@ -130,7 +139,9 @@ render_elements! {
     /// Smithay exige): cursor software (Fase 28) na frente
     /// das superfícies dos clientes.
     pub PolvoRenderElement<=GlesRenderer>;
-    Cursor=SolidColorRenderElement,
+    // Cursor software e decoração SSD: retângulos sólidos.
+    Solid=SolidColorRenderElement,
+    Title=MemoryRenderBufferRenderElement<GlesRenderer>,
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
 }
 
@@ -152,7 +163,7 @@ pub struct RenderItem {
 /// ele vai direto da fonte ao destino, por fd.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionInfo {
-    /// Alvo da seleção (clipboard; primary não é anunciado).
+    /// Alvo da seleção (clipboard ou primária).
     pub target: SelectionTarget,
     /// Tipos MIME oferecidos pela fonte.
     pub mime_types: Vec<String>,
@@ -227,7 +238,7 @@ pub struct ServerState {
     /// `register_x11_popup_surface`, Fase 18, ADR 0035).
     x11_popup_surfaces: HashMap<X11Window, wl_surface::WlSurface>,
     /// Saídas Wayland anunciadas, por nome do modelo.
-    outputs: HashMap<String, Output>,
+    pub(crate) outputs: HashMap<String, Output>,
     /// `wl_surface` → id no `SurfaceRegistry`.
     pub(crate) surface_ids: HashMap<wl_surface::WlSurface, u64>,
     /// `wl_surface` → toplevel, para reconfigurar/fechar.
@@ -341,9 +352,16 @@ pub struct ServerState {
     /// `wl_pointer.set_cursor`, nem plano de hardware):
     /// ele prova onde o ponteiro está e segue o movimento;
     /// o desenho de seta/tema fica para fase futura.
-    cursor_outer: SolidColorBuffer,
+    pub(crate) cursor_outer: SolidColorBuffer,
     /// Miolo claro do cursor software (ver `cursor_outer`).
-    cursor_inner: SolidColorBuffer,
+    pub(crate) cursor_inner: SolidColorBuffer,
+    /// Deslocamento do miolo do cursor (muda com a forma
+    /// pedida via cursor-shape — ver `protocols.rs`).
+    pub(crate) cursor_inner_offset: i32,
+    /// Protocolos além do xdg/layer-shell (decoração,
+    /// fractional-scale, viewporter, ativação, seleção
+    /// primária, cursor-shape — ver `protocols.rs`).
+    pub(crate) protocols: ProtocolsState,
     /// Atalhos resolvidos da config (`window_ops::set_config`
     /// troca; o padrão é o conjunto GNOME).
     pub(crate) shortcuts: ShortcutMap,
@@ -437,6 +455,8 @@ impl ServerState {
                 CURSOR_INNER_SIZE,
                 [230.0 / 255.0, 237.0 / 255.0, 243.0 / 255.0, 1.0],
             ),
+            cursor_inner_offset: CURSOR_INNER_OFFSET,
+            protocols: ProtocolsState::new(display_handle),
             shortcuts: ShortcutMap::defaults(),
             alt_tab: None,
             x11_surfaces: HashMap::new(),
@@ -533,6 +553,9 @@ impl ServerState {
             self.outputs.insert(name.clone(), output);
         }
         self.outputs.retain(|name, _| names.contains(name));
+        // Escala/modo de saídas já anunciadas + escala
+        // preferida fractional das superfícies.
+        self.refresh_output_scales();
     }
 
     /// Quantas saídas Wayland anunciadas.
@@ -560,6 +583,11 @@ impl ServerState {
         } = event
         {
             let (x, y) = self.compositor.borrow().input().pointer();
+            // Clique na decoração SSD foca a dona da barra
+            // (a ação do botão é do `send_pointer_button`).
+            if let Some((window_id, _)) = self.decoration_hit(x, y) {
+                self.compositor.borrow_mut().focus_window(window_id);
+            }
             match self
                 .surface_at(x, y)
                 .and_then(|(surface, _)| self.window_ids.get(&surface).copied())
@@ -602,6 +630,9 @@ impl ServerState {
     /// contorno). Só na saída primária — o modelo de
     /// ponteiro é único (sem layout multi-monitor).
     fn cursor_elements(&self, output_name: &str) -> Vec<PolvoRenderElement> {
+        if self.cursor_hidden() {
+            return Vec::new();
+        }
         if self.primary_output_name().as_deref() != Some(output_name) {
             return Vec::new();
         }
@@ -615,18 +646,18 @@ impl ServerState {
         let (x, y) = self.compositor.borrow().input().pointer();
         let outer = Point::from(((x * scale) as i32, (y * scale) as i32));
         let inner = Point::from((
-            ((x + f64::from(CURSOR_INNER_OFFSET)) * scale) as i32,
-            ((y + f64::from(CURSOR_INNER_OFFSET)) * scale) as i32,
+            ((x + f64::from(self.cursor_inner_offset)) * scale) as i32,
+            ((y + f64::from(self.cursor_inner_offset)) * scale) as i32,
         ));
         vec![
-            PolvoRenderElement::Cursor(SolidColorRenderElement::from_buffer(
+            PolvoRenderElement::Solid(SolidColorRenderElement::from_buffer(
                 &self.cursor_inner,
                 inner,
                 scale,
                 1.0,
                 Kind::Cursor,
             )),
-            PolvoRenderElement::Cursor(SolidColorRenderElement::from_buffer(
+            PolvoRenderElement::Solid(SolidColorRenderElement::from_buffer(
                 &self.cursor_outer,
                 outer,
                 scale,
@@ -724,7 +755,15 @@ impl ServerState {
                         .map(|w| w.geometry)
                 });
                 match geometry {
-                    Some((x, y, _, _)) => (x, y),
+                    // Com SSD o conteúdo começa abaixo da barra.
+                    Some((x, y, _, _)) => {
+                        let bar = self
+                            .window_ids
+                            .get(wl_surface)
+                            .map(|wid| self.titlebar_height(*wid))
+                            .unwrap_or(0);
+                        (x, y + bar)
+                    }
                     None => (0, 0),
                 }
             }
@@ -1126,12 +1165,27 @@ impl ServerState {
             // frente dele. O cursor software vai na frente
             // de tudo.
             let mut elements = self.cursor_elements(&name);
-            elements.extend(
-                surface_elements
-                    .into_iter()
-                    .rev()
-                    .map(PolvoRenderElement::Surface),
-            );
+            // Frente→fundo: cada superfície é precedida da
+            // sua decoração SSD (logo acima dela, abaixo da
+            // janela seguinte no empilhamento).
+            let scale = self
+                .compositor
+                .borrow()
+                .outputs()
+                .get(&name)
+                .map(|o| o.scale_120 as f64 / 120.0)
+                .unwrap_or(1.0);
+            for (item, element) in plan.iter().zip(surface_elements).rev() {
+                self.push_decoration_elements(
+                    &mut graphics.renderer,
+                    &item.surface,
+                    scale,
+                    &mut elements,
+                );
+                if let Some(element) = element {
+                    elements.push(PolvoRenderElement::Surface(element));
+                }
+            }
             log::debug!(
                 "quadro {name}: plano={} superfícies, elementos={} dano_rects={damage_rects}",
                 plan.len(),
@@ -1267,17 +1321,24 @@ impl ServerState {
     ) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
         let plan = self.render_plan(output_name);
         self.render_elements_for_plan(renderer, &plan)
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Elementos de renderização a partir de um plano já
     /// calculado (o `present_frames` calcula o plano uma vez
     /// e o reusa para os elementos e para os frame callbacks).
+    /// Um elemento por item do plano (`None` = superfície
+    /// sem buffer importado), na mesma ordem — o
+    /// `present_frames` intercala a decoração SSD de cada
+    /// janela na posição certa do empilhamento.
     fn render_elements_for_plan(
         &self,
         renderer: &mut GlesRenderer,
         plan: &[RenderItem],
-    ) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
-        let mut elements = Vec::new();
+    ) -> Vec<Option<WaylandSurfaceRenderElement<GlesRenderer>>> {
+        let mut elements = Vec::with_capacity(plan.len());
         for item in plan {
             let element = with_states(&item.surface, |states| {
                 WaylandSurfaceRenderElement::from_surface(
@@ -1290,8 +1351,9 @@ impl ServerState {
                 )
             });
             match element {
-                Ok(Some(element)) => elements.push(element),
+                Ok(Some(element)) => elements.push(Some(element)),
                 Ok(None) => {
+                    elements.push(None);
                     // Antes da Fase 16, TODAS as superfícies
                     // caíam aqui em silêncio (sem o hook de
                     // `on_commit_buffer_handler`, nenhum buffer
@@ -1310,7 +1372,10 @@ impl ServerState {
                         "elemento ausente (sem buffer importado) para a superfície id={id:?} {desc:?}"
                     );
                 }
-                Err(e) => log::warn!("elemento da superfície falhou ({e:?})"),
+                Err(e) => {
+                    elements.push(None);
+                    log::warn!("elemento da superfície falhou ({e:?})");
+                }
             }
         }
         elements
@@ -1722,6 +1787,15 @@ impl ServerState {
                 describe(&focus)
             );
         }
+        if focus != previous {
+            // A cor da barra SSD segue o foco: dano nas
+            // janelas que perderam/ganharam o foco.
+            for surface in [&previous, &focus].into_iter().flatten() {
+                if let Some(window_id) = self.window_ids.get(surface).copied() {
+                    self.damage_window_frame(window_id);
+                }
+            }
+        }
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, focus, serial);
@@ -1780,14 +1854,12 @@ impl ServerState {
         x: f64,
         y: f64,
     ) -> Option<(wl_surface::WlSurface, Point<f64, Logical>)> {
+        // Sobre a decoração SSD não há superfície do
+        // cliente: o ponteiro está na barra/bordas nossas.
+        if self.decoration_hit(x, y).is_some() {
+            return None;
+        }
         let output = self.primary_output_name()?;
-        let scale = self
-            .compositor
-            .borrow()
-            .outputs()
-            .get(&output)
-            .map(|o| o.scale_120 as f64 / 120.0)
-            .unwrap_or(1.0);
         let borrowed = self.compositor.borrow();
         for item in self.render_plan(&output).into_iter().rev() {
             let Some(id) = self.surface_ids.get(&item.surface).copied() else {
@@ -1796,7 +1868,10 @@ impl ServerState {
             let Some(record) = borrowed.surfaces().get(id) else {
                 continue;
             };
-            let (w, h) = (record.width as f64 / scale, record.height as f64 / scale);
+            // O registro guarda o tamanho lógico (viewport
+            // ou buffer/buffer_scale) — sem dividir pela
+            // escala da saída outra vez.
+            let (w, h) = (record.width as f64, record.height as f64);
             if x >= record.x as f64
                 && x < record.x as f64 + w
                 && y >= record.y as f64
@@ -1830,6 +1905,11 @@ impl ServerState {
 
     /// Envia um botão do ponteiro ao cliente focado.
     pub fn send_pointer_button(&mut self, button: u32, state: PressState) {
+        // Clique na decoração SSD é do compositor (botões,
+        // arrastar pela barra, bordas): nunca vai ao cliente.
+        if self.decoration_button(button, state) {
+            return;
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -2225,7 +2305,11 @@ impl CompositorHandler for ServerState {
                     .borrow_mut()
                     .surfaces_mut()
                     .mark_presented(id);
-                if let Some((width, height)) = Self::attached_buffer_size(surface, &buffer) {
+                if let Some(buffer_px) = Self::attached_buffer_size(surface, &buffer) {
+                    // Tamanho LÓGICO no modelo: destino do
+                    // viewport ou buffer/buffer_scale (ver
+                    // `protocols::surface_logical_size`).
+                    let (width, height) = surface_logical_size(surface, buffer_px);
                     let mapped = self.map_registered(id, width, height);
                     if mapped {
                         // Janela flutuante: a geometria acompanha
@@ -2344,6 +2428,10 @@ impl CompositorHandler for ServerState {
     /// removem o registro lá; aqui o `remove` é idempotente.
     fn destroyed(&mut self, surface: &wl_surface::WlSurface) {
         self.pending_buffers.remove(surface);
+        if let Some(window_id) = self.window_ids.get(surface).copied() {
+            self.damage_window_frame(window_id);
+        }
+        self.forget_decoration(surface);
         self.x11_popup_surfaces.retain(|_, s| s != surface);
         if let Some(id) = self.surface_ids.remove(surface) {
             self.damage_surface(id);
@@ -2543,6 +2631,10 @@ impl XdgShellHandler for ServerState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_surface = surface.wl_surface().clone();
+        if let Some(window_id) = self.window_ids.get(&wl_surface).copied() {
+            self.damage_window_frame(window_id);
+        }
+        self.forget_decoration(&wl_surface);
         if let Some(id) = self.surface_ids.remove(&wl_surface) {
             self.damage_surface(id);
             self.compositor.borrow_mut().surfaces_mut().destroy(id);
@@ -2599,6 +2691,8 @@ impl ServerState {
             self.compositor
                 .borrow_mut()
                 .rename_window(window_id, app_id, title);
+            // O título da barra SSD muda com ele.
+            self.damage_window_frame(window_id);
         }
     }
 }
@@ -2656,7 +2750,14 @@ impl SeatHandler for ServerState {
         // cliente focado recebe a oferta da seleção corrente
         // (ver `set_data_device_focus`).
         let client = focused.and_then(|s| s.client());
-        set_data_device_focus(&self.display_handle, seat, client);
+        set_data_device_focus(&self.display_handle, seat, client.clone());
+        // A seleção primária segue o mesmo foco (só entre
+        // clientes Wayland — sem ponte para o X11, ADR 0040).
+        set_primary_focus(&self.display_handle, seat, client);
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.set_cursor_image(image);
     }
 }
 
@@ -2682,6 +2783,18 @@ impl SelectionHandler for ServerState {
         let mime_types = source.as_ref().map(|s| s.mime_types()).unwrap_or_default();
         let has_source = source.is_some();
         log::debug!("seleção nova ({ty:?}): {} mime(s)", mime_types.len());
+        if ty == SelectionTarget::Primary {
+            // Seleção primária entre clientes Wayland: o
+            // Smithay guarda a fonte e serve as leituras;
+            // aqui só o registro. Não apaga o clipboard e
+            // NÃO é ponteada para o X11 (ADR 0040).
+            self.note_primary_selection(SelectionInfo {
+                target: ty,
+                mime_types,
+                has_source,
+            });
+            return;
+        }
         self.selection = Some(SelectionInfo {
             target: ty,
             mime_types: mime_types.clone(),
@@ -2692,9 +2805,9 @@ impl SelectionHandler for ServerState {
         // dono do CLIPBOARD no X, com estes tipos MIME, para
         // os clientes X11 a lerem. Sem XWM ligado, o registo
         // (`xwayland_forwarded_selection`) guarda o que seria
-        // encaminhado. Primary não é anunciado por este
-        // compositor (sem `zwp_primary_selection`), então não
-        // há o que encaminhar. Uma seleção Wayland substitui
+        // encaminhado. A seleção primária existe entre
+        // clientes Wayland, mas não é ponteada (ADR 0049).
+        // Uma seleção Wayland substitui
         // qualquer seleção vinda do X11 (o `x11_selection`
         // expira — a seleção corrente já não é do X11).
         if ty == SelectionTarget::Clipboard {
@@ -2719,12 +2832,17 @@ impl SelectionHandler for ServerState {
 
     fn send_selection(
         &mut self,
-        _ty: SelectionTarget,
+        ty: SelectionTarget,
         mime_type: String,
         fd: std::os::unix::io::OwnedFd,
         _seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
+        if ty != SelectionTarget::Clipboard {
+            // O compositor nunca é fonte da seleção
+            // primária (sem ponte X11 dela — ADR 0040).
+            return;
+        }
         // A seleção do compositor É a ponte do X11 (Fase 21,
         // ADR 0040): o cliente Wayland que a lê está a ler a
         // seleção de um cliente X11 — o XWM vai buscar os
@@ -3098,10 +3216,10 @@ impl XwmHandler for ServerState {
     }
 
     /// Ponte de seleção X11↔Wayland (Fase 21, ADR 0040).
-    /// Só o Clipboard é ponteado: o Primary não é anunciado
-    /// por este compositor (sem `zwp_primary_selection`), e
-    /// não há seleção primária Wayland para oferecer aos
-    /// clientes X11 — devolver `false` aqui faz o XWayland
+    /// Só o Clipboard é ponteado: a seleção primária
+    /// existe entre clientes Wayland (`zwp_primary_selection`,
+    /// ADR 0049), mas não é oferecida aos clientes X11 —
+    /// devolver `false` aqui faz o XWayland
     /// recusar o acesso (o comportamento antigo, por omissão,
     /// era `false` para tudo — o Ciclo 7 provou que nem o
     /// Clipboard chegava).
@@ -3193,6 +3311,12 @@ smithay::delegate_shm!(ServerState);
 smithay::delegate_output!(ServerState);
 smithay::delegate_xwayland_shell!(ServerState);
 smithay::delegate_data_device!(ServerState);
+smithay::delegate_xdg_decoration!(ServerState);
+smithay::delegate_fractional_scale!(ServerState);
+smithay::delegate_viewporter!(ServerState);
+smithay::delegate_xdg_activation!(ServerState);
+smithay::delegate_primary_selection!(ServerState);
+smithay::delegate_cursor_shape!(ServerState);
 
 /// Harness de teste compartilhado com os testes de
 /// `window_ops.rs` (mesmo cliente in-process).
@@ -3364,6 +3488,12 @@ mod tests {
             "wl_output",
             "xdg_wm_base",
             "zwlr_layer_shell_v1",
+            "zxdg_decoration_manager_v1",
+            "wp_fractional_scale_manager_v1",
+            "wp_viewporter",
+            "xdg_activation_v1",
+            "zwp_primary_selection_device_manager_v1",
+            "wp_cursor_shape_manager_v1",
         ] {
             assert!(
                 h.client.client().globals.iter().any(|(_, i, _)| i == iface),

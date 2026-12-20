@@ -21,6 +21,7 @@
 pub mod autostart;
 pub mod backend;
 pub mod compositor;
+pub mod decoration;
 pub mod drm_output;
 pub mod event_loop;
 pub mod frame_stats;
@@ -30,6 +31,7 @@ pub mod input_loop;
 pub mod layout;
 pub mod local_session;
 pub mod output;
+pub mod protocols;
 pub mod server;
 pub mod session;
 pub mod shortcuts;

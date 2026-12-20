@@ -21,11 +21,11 @@
 //!   sob o cursor (o ponteiro está capturado pelo
 //!   compositor — mesmo padrão do anvil/Smithay e do grab
 //!   X11).
-//! - Sem decoração do servidor (xdg-decoration é fase
-//!   futura, fora de escopo): quem pede move/resize é o
-//!   cliente, pela decoração dele. Janela sem decoração do
-//!   cliente não tem por onde arrastar — os atalhos
-//!   (Super+setas) continuam valendo para ela.
+//! - Quem pede move/resize é o cliente (decoração dele)
+//!   ou a barra SSD do servidor (`decoration.rs`, mesmo
+//!   grab via `window_ops::begin_move_resize_grab`).
+//!   Janela sem decoração nenhuma arrasta pelos atalhos
+//!   (Super+setas).
 
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
