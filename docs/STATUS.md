@@ -4642,3 +4642,34 @@ overview (não implementada de propósito — cartão fiel com
 ícone/título reais, limite na ADR 0053); dock da overview é
 réplica desenhada, sem clique próprio; snap mantém
 raio/sombra; CSD/X11 sem raio/sombra nossos.
+
+## Fase 37 — ambiente novo no Polvo OS (2026-12-20, upload pendente)
+
+Pedido do usuário 2026-12-20 18:47 -03 ("coloque o sistema no
+polvoOS"). Numeração decidida: **Fase 37 = ambiente/compositor
+novos na ISO** (etapas 1–6 + visual do mockup + bloqueio
+preto); a preparação Chromium só local (antes chamada Fase 37,
+branch não enviada) fica para depois e renumera (38 ou a
+seguinte livre). Sem Chromium, sem remover Firefox/Epiphany,
+GNOME continua padrão, kernel pinado 6.12.117+deb13-amd64.
+
+**Provado:** 483 testes nas duas toolchains (stable 1.100.1 e
+Rust 1.85.1), clippy/fmt limpos; `.deb` novo em release
+1.85.1, 9.408.668 bytes, SHA256
+`de52c799ef96fbfc14df3b1e2828d8b5bcdacdee4ce841a8c232103f43d7947d`,
+com sessões, `niri-polvo.kdl`, `/etc/pam.d/polvo-compositor` e
+licenças OFL (o `build-deb.sh` não incluía o PAM nem as
+licenças — corrigido). VM sobre a ISO Fase 36 com `dpkg -i`
+do `.deb` novo: sessão do compositor com visual novo
+(painel/dock/foot SSD), overview centrada, Super+L com
+bloqueio preto e relógio gigante, desbloqueio por PAM real,
+44 quadros apresentados e 0 falhas. Evidência em
+`docs/evidence/fase37-ambiente/` (RELATORIO.md + capturas).
+
+**NÃO publicado:** o upload binário do `.deb` para
+`config/packages.chroot/polvo-desktop_0.1.0-1_amd64.deb` no
+repo `polvolunarck/polvo-OS` exige o editor web (o conector
+GitHub só envia texto UTF-8) e não foi feito neste assento.
+Depois do upload: bump `FASE` 36→37, build oficial, release
+Latest tag `fase-37`, conferir ISO/squashfs/boot. Hardware
+real/Ironlake e Wi-Fi real seguem sem prova.

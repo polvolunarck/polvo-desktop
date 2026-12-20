@@ -32,6 +32,7 @@ done
 
 rm -rf "$STAGE" "$DEB"
 mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" \
+    "$STAGE/etc/pam.d" \
     "$STAGE/usr/share/polvo-desktop" \
     "$STAGE/usr/share/wayland-sessions" \
     "$STAGE/usr/share/doc/polvo-desktop"
@@ -50,7 +51,13 @@ install -m 644 "$ROOT/packaging/config-example/config.toml.example" "$STAGE/usr/
 install -m 644 "$ROOT/packaging/session/polvo.desktop" "$STAGE/usr/share/wayland-sessions/polvo.desktop"
 install -m 644 "$ROOT/packaging/session/polvo-compositor.desktop" "$STAGE/usr/share/wayland-sessions/polvo-compositor.desktop"
 
-# Docs do pacote (644).
+# Serviço PAM da tela de bloqueio (ADR 0052) — sem ele o
+# compositor cai para o serviço "login".
+install -m 644 "$ROOT/packaging/pam.d/polvo-compositor" "$STAGE/etc/pam.d/polvo-compositor"
+
+# Docs do pacote (644) + licenças das fontes embutidas (OFL).
+install -m 644 "$ROOT/assets/fonts/LICENSE-OFL.txt" "$STAGE/usr/share/doc/polvo-desktop/LICENSE-OFL.txt"
+install -m 644 "$ROOT/crates/polvo-text/assets/LICENSE-Inter.txt" "$STAGE/usr/share/doc/polvo-desktop/LICENSE-Inter.txt"
 install -m 644 "$ROOT/packaging/debian/changelog" "$STAGE/usr/share/doc/polvo-desktop/changelog.Debian"
 install -m 644 "$ROOT/packaging/debian/copyright" "$STAGE/usr/share/doc/polvo-desktop/copyright"
 install -m 644 "$ROOT/packaging/README.md" "$STAGE/usr/share/doc/polvo-desktop/README.packaging.md"
