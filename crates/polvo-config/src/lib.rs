@@ -71,6 +71,19 @@ pub struct ShortcutsConfig {
     pub workspace_previous: String,
     /// Workspace seguinte na mesma saída.
     pub workspace_next: String,
+    /// Prefixo de modificadores para MOVER a janela focada
+    /// ao workspace 1–9 (ex.: `"Super+Shift"` =
+    /// Super+Shift+1 .. Super+Shift+9, seguindo a janela —
+    /// ADR 0050). Vazio desliga.
+    pub move_window_prefix: String,
+    /// Mover a janela focada ao workspace anterior (seguindo).
+    pub move_window_previous: String,
+    /// Mover a janela focada ao workspace seguinte (seguindo;
+    /// no último com janelas, o destino é o vazio do fim).
+    pub move_window_next: String,
+    /// Toque em Super (pressionar e soltar sem outra tecla)
+    /// alterna o overview do shell (ADR 0050).
+    pub overview_tap: bool,
 }
 
 impl Default for ShortcutsConfig {
@@ -87,6 +100,10 @@ impl Default for ShortcutsConfig {
             workspace_prefix: "Super".to_string(),
             workspace_previous: "Ctrl+Alt+Left".to_string(),
             workspace_next: "Ctrl+Alt+Right".to_string(),
+            move_window_prefix: "Super+Shift".to_string(),
+            move_window_previous: "Ctrl+Alt+Shift+Left".to_string(),
+            move_window_next: "Ctrl+Alt+Shift+Right".to_string(),
+            overview_tap: true,
         }
     }
 }
@@ -332,7 +349,11 @@ mod tests {
         assert_eq!(cfg.shortcuts.close_window, "");
         // Os demais padrões continuam.
         assert_eq!(cfg.shortcuts.snap_left, "Super+Left");
+        assert_eq!(cfg.shortcuts.move_window_prefix, "Super+Shift");
+        assert!(cfg.shortcuts.overview_tap);
         cfg.validate().unwrap();
+        let cfg = Config::from_str("[shortcuts]\noverview_tap = false\n").unwrap();
+        assert!(!cfg.shortcuts.overview_tap);
         // Roundtrip pela serialização preserva a seção.
         let text = toml::to_string(&cfg).unwrap();
         let back = Config::from_str(&text).unwrap();

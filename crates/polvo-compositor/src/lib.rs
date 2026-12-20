@@ -28,6 +28,7 @@ pub mod frame_stats;
 pub mod grab;
 pub mod input;
 pub mod input_loop;
+pub mod ipc_server;
 pub mod layout;
 pub mod local_session;
 pub mod output;

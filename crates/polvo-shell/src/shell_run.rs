@@ -201,6 +201,13 @@ fn make_renderer(client: &Client, width: u32, height: u32, scale: f32) -> Surfac
 pub fn run() -> Result<()> {
     require_wayland()?;
     let mut shell = Shell::new()?;
+    // Compositor próprio (ADR 0050): com o socket IPC dele
+    // no ambiente, o shell fala com ele (overview/painel/
+    // dock com o estado real); senão, Niri (1ª geração).
+    if polvo_ipc::polvo_available() {
+        shell.set_window_manager(Box::new(polvo_ipc::IpcClient::polvo()));
+        log::info!("shell sobre o compositor próprio (IPC)");
+    }
     shell.connect_niri();
     shell.start_system_watcher();
     shell.start_notification_server();
@@ -274,6 +281,15 @@ pub fn run() -> Result<()> {
             fds.push(pollfd(surface.client.poll_fd()));
         }
         if let Some(fd) = shell.watcher_wake_fd() {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // IPC do compositor: acordar na hora do evento (o
+        // toque em Super abre o overview sem esperar 1 s).
+        if let Some(fd) = shell.ipc_poll_fd() {
             fds.push(libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -561,13 +577,16 @@ fn handle_overlay_click(
         OverlayKind::Overview => {
             match shell.overview.hit_test(x, y, renderer) {
                 OverviewHit::Workspace(i) => {
+                    // Troca de workspace e o overview FICA
+                    // aberto mostrando o estado novo (Esc ou
+                    // clique numa janela fecha — ADR 0050).
                     let idx = shell.overview.workspaces.get(i).map(|w| w.idx);
                     if let Some(idx) = idx {
                         if let Err(e) = shell.focus_workspace(idx) {
                             log::warn!("não focou o workspace {idx} ({e})");
                         }
                     }
-                    shell.close_overlay();
+                    shell.request_overlay_redraw();
                 }
                 OverviewHit::Window(i) => {
                     let id = shell.overview.filtered_windows().get(i).map(|w| w.id);
@@ -735,6 +754,7 @@ mod tests {
             workspace_id: Some(ws),
             is_focused: focused,
             is_floating: false,
+            is_minimized: false,
         }
     }
 
@@ -1044,6 +1064,19 @@ mod tests {
         assert!(shell.overlay.is_none());
         assert!(shell.take_overlay_close());
         assert!(!shell.take_overlay_close());
+    }
+
+    #[test]
+    fn overview_toggle_event_opens_and_closes() {
+        // Toque em Super no compositor próprio (ADR 0050):
+        // o evento IPC alterna o overview do shell.
+        let mut shell = Shell::new().unwrap();
+        shell.apply_event(IpcEvent::OverviewToggle);
+        assert_eq!(shell.overlay, Some(OverlayKind::Overview));
+        assert_eq!(shell.take_overlay_request(), Some(OverlayKind::Overview));
+        shell.apply_event(IpcEvent::OverviewToggle);
+        assert!(shell.overlay.is_none());
+        assert!(shell.take_overlay_close());
     }
 
     #[test]

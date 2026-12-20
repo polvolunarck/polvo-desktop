@@ -1,11 +1,18 @@
 //! Overview própria: workspaces, janelas abertas, busca integrada.
 //!
 //! Não depende do overview do Niri: os cartões são construídos do
-//! estado IPC (título/app_id/ícone). O Niri não fornece miniaturas
-//! via IPC — os cartões mostram título, app e ícone, sem fingir
-//! miniatura. Fechar (`CloseWindow`) e mover para workspace
-//! (`MoveWindowToWorkspace`) são ações reais via IPC; arrastar e
-//! redimensionar não existem nesta fase.
+//! estado IPC (título/app_id/ícone) — no compositor próprio, o
+//! estado real vindo do socket IPC dele (ADR 0050). Nenhum dos
+//! dois fornece miniaturas via IPC — os cartões mostram título,
+//! app, workspace e ícone, sem fingir miniatura (miniatura de
+//! verdade exigiria capturar buffers no compositor: custo e
+//! risco altos no hardware alvo, decisão registrada na ADR).
+//! Mostra as janelas de TODOS os workspaces (ordenadas por
+//! workspace), com o workspace e o estado minimizada no cartão:
+//! clicar numa janela foca e troca de workspace se preciso;
+//! clicar numa pílula troca de workspace e o overview fica
+//! aberto mostrando o estado novo; Esc fecha. Fechar
+//! (`CloseWindow`) é ação real via IPC; arrastar não existe.
 
 use polvo_apps::icons::IconCache;
 use polvo_apps::search::normalize;
@@ -56,16 +63,23 @@ impl OverviewModel {
             .or_else(|| self.workspaces.iter().find(|w| w.is_active))
     }
 
-    /// Janelas do workspace focado, filtradas pela busca.
+    /// Índice (1-based) do workspace de uma janela, para o
+    /// rótulo do cartão e a ordenação.
+    fn workspace_idx(&self, window: &Window) -> u8 {
+        window
+            .workspace_id
+            .and_then(|id| self.workspaces.iter().find(|w| w.id == id))
+            .map(|w| w.idx)
+            .unwrap_or(0)
+    }
+
+    /// Janelas de todos os workspaces, ordenadas por
+    /// workspace e id, filtradas pela busca.
     pub fn filtered_windows(&self) -> Vec<&Window> {
-        let ws_id = self.focused_workspace().map(|w| w.id);
         let q = normalize(self.query.trim());
-        self.windows
+        let mut windows: Vec<&Window> = self
+            .windows
             .iter()
-            .filter(|w| match ws_id {
-                Some(id) => w.workspace_id == Some(id),
-                None => true,
-            })
             .filter(|w| {
                 if q.is_empty() {
                     return true;
@@ -77,7 +91,9 @@ impl OverviewModel {
                 ));
                 hay.contains(&q)
             })
-            .collect()
+            .collect();
+        windows.sort_by_key(|w| (self.workspace_idx(w), w.id));
+        windows
     }
 
     /// Geometria dos cartões (colunas conforme a largura).
@@ -229,9 +245,29 @@ impl OverviewModel {
                 TextStyle::new(12.0, theme.card_text_dim),
                 None,
             );
+            // Estado real: workspace da janela, minimizada,
+            // em foco — nada inventado.
+            let ws_idx = self.workspace_idx(win);
+            let mut status = if ws_idx > 0 {
+                format!("Área {ws_idx}")
+            } else {
+                String::new()
+            };
+            if win.is_minimized {
+                if !status.is_empty() {
+                    status.push_str(" · ");
+                }
+                status.push_str("minimizada");
+            }
             if win.is_focused {
+                if !status.is_empty() {
+                    status.push_str(" · ");
+                }
+                status.push_str("em foco");
+            }
+            if !status.is_empty() {
                 scene.text(
-                    "em foco",
+                    &status,
                     rect.x + 12,
                     rect.y + 92,
                     TextStyle::new(11.0, theme.accent),
@@ -241,7 +277,7 @@ impl OverviewModel {
         }
         if wins.is_empty() {
             scene.text(
-                "Nenhuma janela neste workspace.",
+                "Nenhuma janela aberta.",
                 24,
                 160,
                 TextStyle::new(14.0, theme.card_text_dim),
@@ -302,6 +338,7 @@ mod tests {
             workspace_id: Some(ws),
             is_focused: focused,
             is_floating: false,
+            is_minimized: false,
         }
     }
 
@@ -329,11 +366,13 @@ mod tests {
     }
 
     #[test]
-    fn filtered_windows_only_current_workspace() {
+    fn filtered_windows_all_workspaces_ordered() {
+        // Todas as janelas (clicar foca e troca de workspace
+        // se preciso), ordenadas por workspace.
         let m = model();
         let wins = m.filtered_windows();
-        assert_eq!(wins.len(), 2);
-        assert!(wins.iter().all(|w| w.workspace_id == Some(1)));
+        assert_eq!(wins.len(), 3);
+        assert_eq!(wins.iter().map(|w| w.id).collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 
     #[test]
@@ -344,7 +383,7 @@ mod tests {
         assert_eq!(wins.len(), 1);
         assert_eq!(wins[0].id, 2);
         m.query = "terminal".to_string();
-        assert_eq!(m.filtered_windows().len(), 1);
+        assert_eq!(m.filtered_windows().len(), 2);
     }
 
     #[test]
@@ -354,7 +393,7 @@ mod tests {
         m.move_selection(1);
         assert_eq!(m.selected_window().unwrap().id, 2);
         m.move_selection(5);
-        assert_eq!(m.selected_window().unwrap().id, 2);
+        assert_eq!(m.selected_window().unwrap().id, 3);
         m.move_selection(-5);
         assert_eq!(m.selected_window().unwrap().id, 1);
     }

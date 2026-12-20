@@ -116,6 +116,16 @@ fn run_local_session() -> ExitCode {
         }
         None => println!("polvo-compositor: sem socket (sem XDG_RUNTIME_DIR)"),
     }
+    // IPC do compositor (ADR 0050): exportado para os filhos
+    // da sessão (o polvo-shell do autostart acha o overview
+    // real por aqui; apps lançados do terminal também).
+    match session.ipc_socket_path() {
+        Some(path) => {
+            std::env::set_var("POLVO_COMPOSITOR_SOCKET", &path);
+            println!("polvo-compositor: POLVO_COMPOSITOR_SOCKET={path} exportado");
+        }
+        None => println!("polvo-compositor: sem socket IPC (shell externo sem overview)"),
+    }
     println!(
         "polvo-compositor: libinput no loop: {}",
         session.libinput_available()

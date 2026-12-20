@@ -53,6 +53,7 @@ fn window(id: u64, title: &str, app_id: &str, focused: bool) -> Window {
         workspace_id: Some(1),
         is_focused: focused,
         is_floating: false,
+        is_minimized: false,
     }
 }
 

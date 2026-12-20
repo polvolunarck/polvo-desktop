@@ -122,6 +122,21 @@ impl LocalSession {
             }
         }
         state.sync_outputs();
+        // IPC externo (ADR 0050): o socket que o polvo-shell
+        // (processo separado, autostart) usa para
+        // overview/painel/dock reais. Best-effort com aviso:
+        // sem XDG_RUNTIME_DIR ou sem bind, a sessão sobe sem
+        // IPC externo (o shell embutido segue funcionando).
+        match crate::ipc_server::socket_path_from_env() {
+            Some(path) => {
+                if let Err(e) = state.ipc.bind(path) {
+                    log::warn!("IPC do compositor não escutou ({e}); shell externo sem overview");
+                }
+            }
+            None => {
+                log::warn!("sem XDG_RUNTIME_DIR; IPC do compositor desligado");
+            }
+        }
         let event_loop = CompositorLoop::new()?;
         let handle = event_loop.handle();
         // Fase 21 (ADR 0040): a ponte de seleção X11→Wayland
@@ -396,7 +411,16 @@ impl LocalSession {
         let autostart_children: Rc<RefCell<Vec<AutostartChild>>> =
             Rc::new(RefCell::new(Vec::new()));
         let autostart_reap = Rc::clone(&autostart_children);
+        let tick_exit_signal = event_loop.loop_signal();
         event_loop.insert_periodic_timer(Duration::from_millis(16), move |state| {
+            // IPC externo primeiro: ações do shell externo
+            // (focar/trocar pelo overview) e eventos para ele
+            // (incl. o toque em Super) sem esperar o quadro.
+            state.service_ipc();
+            if state.compositor_handle().borrow().shutdown_requested() {
+                log::info!("encerramento pedido pelo IPC (Quit); parando a sessão");
+                tick_exit_signal.stop();
+            }
             if let Some(shell) = state.shell.as_mut() {
                 shell.tick();
             }
@@ -425,6 +449,17 @@ impl LocalSession {
     /// Nome do socket Wayland de escuta, se criado.
     pub fn socket_name(&self) -> Option<&str> {
         self.socket_name.as_deref()
+    }
+
+    /// Caminho do socket IPC do compositor, se escutando
+    /// (ADR 0050 — vai para o ambiente dos filhos e é
+    /// exportado pelo binário como
+    /// `POLVO_COMPOSITOR_SOCKET`).
+    pub fn ipc_socket_path(&self) -> Option<String> {
+        self.state
+            .ipc
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
     }
 
     /// A fonte libinput entrou no loop?
@@ -521,7 +556,8 @@ impl LocalSession {
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()));
         let commands = autostart::default_commands(exe_dir.as_deref());
-        let children = autostart::spawn_commands(&commands, &socket);
+        let ipc_socket = self.ipc_socket_path();
+        let children = autostart::spawn_commands(&commands, &socket, ipc_socket.as_deref());
         let spawned = children.len();
         self.autostart_children.borrow_mut().extend(children);
         spawned

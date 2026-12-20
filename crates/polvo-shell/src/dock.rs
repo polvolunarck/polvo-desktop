@@ -247,6 +247,7 @@ mod tests {
             workspace_id: Some(1),
             is_focused: focused,
             is_floating: false,
+            is_minimized: false,
         }
     }
 

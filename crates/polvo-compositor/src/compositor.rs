@@ -35,6 +35,13 @@ pub struct Compositor {
     input: InputState,
     session: Option<CompositorSession>,
     pending: VecDeque<Event>,
+    /// Espelho dos eventos para os clientes IPC externos
+    /// (o shell como processo separado — ADR 0050). O
+    /// `pending` é do shell embutido (`LocalWindowManager`);
+    /// sem o espelho, um drenaria os eventos do outro. O
+    /// servidor IPC drena isto a cada tick (descarta se não
+    /// há cliente de eventos — nunca cresce sem limite).
+    broadcast: VecDeque<Event>,
     previous_workspace: Option<u64>,
     shutdown_requested: bool,
     /// Altura do painel superior (config), para a área útil
@@ -58,6 +65,7 @@ impl Compositor {
             input: InputState::default(),
             session: None,
             pending: VecDeque::new(),
+            broadcast: VecDeque::new(),
             previous_workspace: None,
             shutdown_requested: false,
             panel_height: polvo_config::Config::default().panel_height as i32,
@@ -177,12 +185,16 @@ impl Compositor {
             })
             .unwrap_or((0, 0, 0, 0));
         self.windows.set_geometry(id, geometry);
+        // Janela nova no vazio do fim faz nascer o próximo
+        // vazio (política dinâmica — ADR 0050).
+        self.normalize_workspaces_of(workspace);
         if let Some(window) = self.windows.get(id) {
-            self.pending.push_back(Event::WindowOpenedOrChanged {
+            self.push_event(Event::WindowOpenedOrChanged {
                 window: ipc_window(window),
             });
         }
         self.emit_windows_changed();
+        self.emit_workspaces_changed();
         id
     }
 
@@ -199,18 +211,28 @@ impl Compositor {
                 .filter(|w| w.workspace_id == ws)
                 .map(|w| w.id);
             self.workspaces.set_active_window(ws, next);
+            // Fechar a última janela de um workspace do meio
+            // (não ativo) remove-o; o ativo vazio fica até o
+            // usuário sair dele (ADR 0050).
+            self.normalize_workspaces_of(ws);
         }
-        self.pending.push_back(Event::WindowClosed { id });
+        self.push_event(Event::WindowClosed { id });
         self.emit_windows_changed();
+        self.emit_workspaces_changed();
         true
     }
 
     /// Foca uma janela. `false` se não existe. Focar uma
     /// minimizada restaura-a (clique no dock/overview,
-    /// Alt+Tab) — é o comportamento do GNOME.
+    /// Alt+Tab) e focar uma de outro workspace troca para o
+    /// workspace dela — é o comportamento do GNOME, e é o
+    /// que o clique num cartão do overview espera.
     pub fn focus_window(&mut self, id: u64) -> bool {
-        if self.windows.get(id).is_none() {
+        let Some(workspace_id) = self.windows.get(id).map(|w| w.workspace_id) else {
             return false;
+        };
+        if self.workspaces.focused().map(|ws| ws.id) != Some(workspace_id) {
+            self.activate_workspace(workspace_id);
         }
         self.windows.set_minimized(id, false);
         if !self.windows.focus(id) {
@@ -219,32 +241,28 @@ impl Compositor {
         if let Some(window) = self.windows.get(id) {
             let ws = window.workspace_id;
             self.workspaces.set_active_window(ws, Some(id));
-            self.pending
-                .push_back(Event::WindowFocusChanged { id: Some(id) });
+            self.push_event(Event::WindowFocusChanged { id: Some(id) });
         }
         self.emit_windows_changed();
         true
     }
 
-    /// Foca um workspace por índice 1-based na saída focada. Se o
-    /// índice não existe, o workspace é criado (estilo Niri).
+    /// Foca um workspace por índice 1-based na saída focada.
+    /// Índice que não existe NÃO cria nada (ADR 0050, estilo
+    /// GNOME): o destino novo é só o vazio do fim, que já
+    /// existe na lista.
     pub fn focus_workspace_by_index(&mut self, index: u8) -> bool {
         let output = match self.focused_output() {
             Some(output) => output,
             None => return false,
         };
-        let id = match self.workspaces.by_index(&output, index) {
-            Some(ws) => ws.id,
-            None => {
-                // Criar até o índice pedido (Niri cria sob demanda).
-                let mut id = 0;
-                while self.workspaces.on_output(&output).len() < index as usize {
-                    id = self.workspaces.create(&output, None);
-                }
-                id
+        match self.workspaces.by_index(&output, index) {
+            Some(ws) => {
+                let id = ws.id;
+                self.activate_workspace(id)
             }
-        };
-        self.activate_workspace(id)
+            None => false,
+        }
     }
 
     /// Foca um workspace por nome na saída focada (cria se não há).
@@ -285,16 +303,23 @@ impl Compositor {
     }
 
     /// Move uma janela para um workspace (por índice ou nome, na
-    /// saída da janela). `false` se a janela não existe.
+    /// saída da janela). Índice que não existe não cria nada
+    /// (ADR 0050); nome cria o workspace nomeado. Com
+    /// `follow`, troca para o workspace destino e foca a
+    /// janela (o atalho Super+Shift+N do GNOME); sem, a
+    /// janela sai de vista e o foco fica no workspace atual
+    /// (ação do shell). `false` se a janela/destino não existe.
     pub fn move_window_to_workspace(
         &mut self,
         window_id: u64,
         reference: &WorkspaceReference,
+        follow: bool,
     ) -> bool {
         let Some(window) = self.windows.get(window_id) else {
             return false;
         };
         let origin_workspace = window.workspace_id;
+        let was_focused = window.focused;
         let output = self
             .workspaces
             .get(origin_workspace)
@@ -304,29 +329,48 @@ impl Compositor {
         let target = match reference {
             WorkspaceReference::Index(index) => match self.workspaces.by_index(&output, *index) {
                 Some(ws) => ws.id,
-                None => {
-                    let mut id = 0;
-                    while self.workspaces.on_output(&output).len() < *index as usize {
-                        id = self.workspaces.create(&output, None);
-                    }
-                    id
-                }
+                None => return false,
             },
             WorkspaceReference::Name(name) => self.workspaces.by_name_or_create(&output, name),
         };
+        if target == origin_workspace {
+            return true;
+        }
         if !self.windows.move_to_workspace(window_id, target) {
             return false;
         }
-        // A janela ativa do workspace de origem pode ter mudado.
-        let origin = origin_workspace;
-        let next = self
-            .windows
-            .focused()
-            .filter(|w| w.workspace_id == origin)
-            .map(|w| w.id)
-            .or_else(|| self.windows.windows_on(origin).iter().map(|w| w.id).min());
-        self.workspaces.set_active_window(origin, next);
         self.workspaces.set_active_window(target, Some(window_id));
+        if follow {
+            // Segue a janela: troca de workspace e foca-a
+            // (desminimizando, como o foco normal).
+            self.activate_workspace(target);
+            self.focus_window(window_id);
+        } else {
+            // A janela ativa/foco da origem podem ter mudado:
+            // se a que saiu era a focada, o foco vai para a
+            // mais recente que ficou (ou some, se não há).
+            if was_focused {
+                match self
+                    .windows
+                    .next_focusable(origin_workspace, Some(window_id))
+                {
+                    Some(next) => {
+                        self.windows.focus(next);
+                    }
+                    None => self.windows.defocus(),
+                }
+            }
+            let next = self
+                .windows
+                .focused()
+                .filter(|w| w.workspace_id == origin_workspace)
+                .map(|w| w.id)
+                .or_else(|| self.windows.next_focusable(origin_workspace, None));
+            self.workspaces.set_active_window(origin_workspace, next);
+        }
+        // Mover para o vazio do fim faz nascer o próximo
+        // vazio; a origem vazia do meio some (se não ativa).
+        self.normalize_workspaces_on(&output);
         self.emit_windows_changed();
         self.emit_workspaces_changed();
         true
@@ -364,7 +408,7 @@ impl Compositor {
         // o toplevel), então sem o evento o painel mostraria a
         // janela sem identidade até outro evento qualquer.
         if let Some(window) = self.windows.get(id) {
-            self.pending.push_back(Event::WindowOpenedOrChanged {
+            self.push_event(Event::WindowOpenedOrChanged {
                 window: ipc_window(window),
             });
         }
@@ -381,7 +425,7 @@ impl Compositor {
         // Mesmo motivo do `rename_window`: o shell só sabe da
         // janela pelos eventos.
         if let Some(window) = self.windows.get(id) {
-            self.pending.push_back(Event::WindowOpenedOrChanged {
+            self.push_event(Event::WindowOpenedOrChanged {
                 window: ipc_window(window),
             });
         }
@@ -407,7 +451,7 @@ impl Compositor {
             return false;
         }
         if let Some(window) = self.windows.get(id) {
-            self.pending.push_back(Event::WindowOpenedOrChanged {
+            self.push_event(Event::WindowOpenedOrChanged {
                 window: ipc_window(window),
             });
         }
@@ -430,7 +474,7 @@ impl Compositor {
             return false;
         }
         if let Some(window) = self.windows.get(id) {
-            self.pending.push_back(Event::WindowOpenedOrChanged {
+            self.push_event(Event::WindowOpenedOrChanged {
                 window: ipc_window(window),
             });
         }
@@ -465,9 +509,117 @@ impl Compositor {
         self.input.apply(event);
     }
 
-    /// Eventos pendentes para o shell (drena a fila).
+    /// Eventos pendentes para o shell embutido (drena a fila).
     pub fn take_events(&mut self) -> Vec<Event> {
         self.pending.drain(..).collect()
+    }
+
+    /// Eventos para os clientes IPC externos (drena o
+    /// espelho — ver o campo `broadcast`).
+    pub fn take_broadcast_events(&mut self) -> Vec<Event> {
+        self.broadcast.drain(..).collect()
+    }
+
+    /// Enfileira um evento para o shell embutido E para os
+    /// clientes IPC externos.
+    fn push_event(&mut self, event: Event) {
+        self.broadcast.push_back(event.clone());
+        self.pending.push_back(event);
+    }
+
+    /// Pede ao shell para alternar o overview (toque em
+    /// Super — ADR 0050). Quem abre/fecha é o shell; o
+    /// compositor só avisa pelos dois canais de evento.
+    pub fn request_overview_toggle(&mut self) {
+        self.push_event(Event::OverviewToggle);
+    }
+
+    /// Aplica a política dinâmica de workspaces (ADR 0050)
+    /// na saída do workspace dado: um vazio no fim, vazios
+    /// do meio removidos (menos o ativo/nomeados).
+    fn normalize_workspaces_of(&mut self, workspace_id: u64) {
+        let Some(output) = self
+            .workspaces
+            .get(workspace_id)
+            .map(|ws| ws.output.clone())
+        else {
+            return;
+        };
+        self.normalize_workspaces_on(&output);
+    }
+
+    fn normalize_workspaces_on(&mut self, output: &str) {
+        // `has_windows` empresta `self.windows` enquanto
+        // `normalize_dynamic` muta `self.workspaces`: a
+        // contagem vai fotografada antes.
+        let occupied: std::collections::HashSet<u64> =
+            self.windows.all().iter().map(|w| w.workspace_id).collect();
+        let removed = self
+            .workspaces
+            .normalize_dynamic(output, |id| occupied.contains(&id));
+        if let Some(previous) = self.previous_workspace {
+            if removed.contains(&previous) {
+                self.previous_workspace = None;
+            }
+        }
+    }
+
+    /// Janelas no formato do IPC (snapshot para o servidor
+    /// IPC responder `Windows`/`FocusedWindow`).
+    pub fn ipc_windows(&self) -> Vec<polvo_ipc::Window> {
+        self.windows.all().iter().map(|w| ipc_window(w)).collect()
+    }
+
+    /// Workspaces no formato do IPC (snapshot idem).
+    pub fn ipc_workspaces(&self) -> Vec<polvo_ipc::Workspace> {
+        self.workspaces
+            .all()
+            .iter()
+            .map(|w| ipc_workspace(self, w))
+            .collect()
+    }
+
+    /// Aplica uma ação do IPC (shell embutido ou externo —
+    /// o mesmo caminho). `false` = ação sem alvo.
+    pub fn apply_action(&mut self, action: &Action) -> bool {
+        match action {
+            Action::FocusWindow { id } => self.focus_window(*id),
+            // Fechar pelo shell pede o fecho ao cliente (fila
+            // drenada pelo servidor no tick) — não fecha o
+            // modelo por conta própria, senão o cliente fica
+            // órfão com a superfície viva.
+            Action::CloseWindow { id: Some(id) } => self.request_close_window(*id),
+            Action::CloseWindow { id: None } => match self.windows.focused().map(|w| w.id) {
+                Some(id) => self.request_close_window(id),
+                None => false,
+            },
+            Action::FocusWorkspace {
+                reference: WorkspaceReference::Index(index),
+            } => self.focus_workspace_by_index(*index),
+            Action::FocusWorkspace {
+                reference: WorkspaceReference::Name(name),
+            } => self.focus_workspace_by_name(name),
+            Action::FocusWorkspaceDown {} => self.focus_workspace_neighbor(1),
+            Action::FocusWorkspaceUp {} => self.focus_workspace_neighbor(-1),
+            Action::FocusWorkspacePrevious {} => self.focus_workspace_previous(),
+            Action::MoveWindowToWorkspace {
+                window_id,
+                reference,
+            } => {
+                let id = match window_id {
+                    Some(id) => *id,
+                    None => match self.windows.focused() {
+                        Some(window) => window.id,
+                        None => return false,
+                    },
+                };
+                self.move_window_to_workspace(id, reference, false)
+            }
+            Action::Quit { .. } => {
+                self.shutdown_requested = true;
+                true
+            }
+        }
     }
 
     /// Foi pedido o encerramento (`Quit`)?
@@ -486,21 +638,22 @@ impl Compositor {
         if let Some(prev) = previous {
             self.previous_workspace = Some(prev);
         }
-        // O foco de janela segue o workspace: foca a janela
-        // ativa dele se ela estiver visível; minimizada (ou
-        // sumida) cai para a próxima focável do workspace;
-        // vazio desfoca. Trocar de workspace nunca restaura
-        // uma minimizada por conta própria.
-        let target = self
-            .workspaces
-            .get(id)
-            .and_then(|ws| ws.active_window_id)
-            .filter(|window_id| {
-                self.windows
-                    .get(*window_id)
-                    .is_some_and(|w| !w.minimized && w.workspace_id == id)
-            })
-            .or_else(|| self.windows.next_focusable(id, None));
+        // O foco de janela segue o workspace: vai para a
+        // janela mais recentemente usada dele que não esteja
+        // minimizada (a MRU filtrada pelo workspace — ADR
+        // 0050); sem nenhuma, desfoca (sem foco preso na
+        // janela do workspace anterior). Trocar de workspace
+        // nunca restaura uma minimizada por conta própria.
+        let target = self.windows.next_focusable(id, None).or_else(|| {
+            self.workspaces
+                .get(id)
+                .and_then(|ws| ws.active_window_id)
+                .filter(|window_id| {
+                    self.windows
+                        .get(*window_id)
+                        .is_some_and(|w| !w.minimized && w.workspace_id == id)
+                })
+        });
         match target {
             Some(window_id) => {
                 self.windows.focus(window_id);
@@ -511,8 +664,11 @@ impl Compositor {
                 self.workspaces.set_active_window(id, None);
             }
         }
-        self.pending
-            .push_back(Event::WorkspaceActivated { id, focused: true });
+        // Sair de um workspace vazio do meio remove-o (o
+        // ativo vazio só fica enquanto você está nele).
+        self.normalize_workspaces_of(id);
+        self.push_event(Event::WorkspaceActivated { id, focused: true });
+        self.emit_windows_changed();
         self.emit_workspaces_changed();
         true
     }
@@ -520,7 +676,7 @@ impl Compositor {
     fn emit_windows_changed(&mut self) {
         let windows: Vec<polvo_ipc::Window> =
             self.windows.all().iter().map(|w| ipc_window(w)).collect();
-        self.pending.push_back(Event::WindowsChanged { windows });
+        self.push_event(Event::WindowsChanged { windows });
     }
 
     fn emit_workspaces_changed(&mut self) {
@@ -530,8 +686,7 @@ impl Compositor {
             .iter()
             .map(|w| ipc_workspace(self, w))
             .collect();
-        self.pending
-            .push_back(Event::WorkspacesChanged { workspaces });
+        self.push_event(Event::WorkspacesChanged { workspaces });
     }
 }
 
@@ -552,6 +707,7 @@ fn ipc_window(window: &CompositorWindow) -> polvo_ipc::Window {
         workspace_id: Some(window.workspace_id),
         is_focused: window.focused,
         is_floating: window.floating,
+        is_minimized: window.minimized,
     }
 }
 
@@ -647,49 +803,9 @@ impl WindowManager for LocalWindowManager {
     }
 
     fn send_action(&mut self, action: &Action) -> Result<()> {
-        let mut compositor = self.compositor.borrow_mut();
-        let ok = match action {
-            Action::FocusWindow { id } => compositor.focus_window(*id),
-            // Fechar pelo shell pede o fecho ao cliente (fila
-            // drenada pelo servidor no tick) — não fecha o
-            // modelo por conta própria, senão o cliente fica
-            // órfão com a superfície viva.
-            Action::CloseWindow { id: Some(id) } => compositor.request_close_window(*id),
-            Action::CloseWindow { id: None } => {
-                let id = compositor.windows.focused().map(|w| w.id);
-                match id {
-                    Some(id) => compositor.request_close_window(id),
-                    None => false,
-                }
-            }
-            Action::FocusWorkspace {
-                reference: WorkspaceReference::Index(index),
-            } => compositor.focus_workspace_by_index(*index),
-            Action::FocusWorkspace {
-                reference: WorkspaceReference::Name(name),
-            } => compositor.focus_workspace_by_name(name),
-            Action::FocusWorkspaceDown {} => compositor.focus_workspace_neighbor(1),
-            Action::FocusWorkspaceUp {} => compositor.focus_workspace_neighbor(-1),
-            Action::FocusWorkspacePrevious {} => compositor.focus_workspace_previous(),
-            Action::MoveWindowToWorkspace {
-                window_id,
-                reference,
-            } => {
-                let id = match window_id {
-                    Some(id) => *id,
-                    None => match compositor.windows.focused() {
-                        Some(window) => window.id,
-                        None => return Err(Error::Ipc("nenhuma janela focada".to_string())),
-                    },
-                };
-                compositor.move_window_to_workspace(id, reference)
-            }
-            Action::Quit { .. } => {
-                compositor.shutdown_requested = true;
-                true
-            }
-        };
-        if ok {
+        // O mesmo caminho das ações do shell externo (IPC):
+        // `Compositor::apply_action`.
+        if self.compositor.borrow_mut().apply_action(action) {
             Ok(())
         } else {
             Err(Error::Ipc(format!(
@@ -848,5 +964,101 @@ mod tests {
         let mut compositor = compositor_with_output();
         compositor.apply_input(CompositorInputEvent::PointerMotion { x: 100.0, y: 50.0 });
         assert_eq!(compositor.input().pointer(), (100.0, 50.0));
+    }
+    #[test]
+    fn dynamic_workspaces_gnome_lifecycle() {
+        let mut compositor = compositor_with_output();
+        // Início: um workspace vazio (o do fim).
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 1);
+        // Janela nova abre no atual e nasce o vazio do fim.
+        let a = compositor.open_window(Some("foot".to_string()), None, None);
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 2);
+        assert_eq!(compositor.windows.get(a).unwrap().workspace_id, 1);
+        // Super+9 sem workspace 9: nada acontece (não cria).
+        assert!(!compositor.focus_workspace_by_index(9));
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 2);
+        assert_eq!(compositor.workspaces.focused().unwrap().id, 1);
+        // Ir ao vazio do fim e abrir janela lá: nasce outro.
+        assert!(compositor.focus_workspace_by_index(2));
+        assert_eq!(compositor.windows.focused(), None);
+        let b = compositor.open_window(Some("foot".to_string()), None, None);
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 3);
+        assert_eq!(
+            compositor
+                .workspaces
+                .index_on_output(compositor.windows.get(b).unwrap().workspace_id),
+            Some(2)
+        );
+        // Fechar a janela do workspace 1 (não ativo): ele
+        // some e os índices compactam.
+        assert!(compositor.close_window(a));
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 2);
+        assert_eq!(
+            compositor
+                .workspaces
+                .index_on_output(compositor.windows.get(b).unwrap().workspace_id),
+            Some(1)
+        );
+        // Fechar a última do ativo: o ativo vazio FICA (não
+        // joga o usuário para outro workspace)...
+        assert!(compositor.close_window(b));
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 2);
+        assert_eq!(compositor.windows.focused(), None);
+        // ...e some quando o usuário sai dele.
+        assert!(compositor.focus_workspace_neighbor(1));
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 1);
+        // No vazio do fim, "seguinte" não cria outro.
+        assert!(!compositor.focus_workspace_neighbor(1));
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 1);
+    }
+
+    #[test]
+    fn switch_focuses_most_recent_and_focus_window_switches_workspace() {
+        let mut compositor = compositor_with_output();
+        let a = compositor.open_window(Some("a".to_string()), None, None);
+        let b = compositor.open_window(Some("b".to_string()), None, None);
+        // MRU do workspace 1: b, a. Focar `a` inverte.
+        assert!(compositor.focus_window(a));
+        assert!(compositor.focus_workspace_by_index(2));
+        let c = compositor.open_window(Some("c".to_string()), None, None);
+        // Voltar: foco na mais recente do workspace 1 (`a`).
+        assert!(compositor.focus_workspace_by_index(1));
+        assert_eq!(compositor.windows.focused().unwrap().id, a);
+        // Focar janela de outro workspace troca para ele
+        // (clique no cartão do overview).
+        assert!(compositor.focus_window(c));
+        assert_eq!(compositor.windows.focused().unwrap().id, c);
+        assert_eq!(
+            compositor.workspaces.focused().unwrap().id,
+            compositor.windows.get(c).unwrap().workspace_id
+        );
+        let _ = b;
+    }
+
+    #[test]
+    fn move_window_follow_and_stay() {
+        let mut compositor = compositor_with_output();
+        let a = compositor.open_window(Some("a".to_string()), None, None);
+        let b = compositor.open_window(Some("b".to_string()), None, None);
+        // Mover a focada (b) ao vazio do fim seguindo: troca
+        // de workspace, foco nela, nasce o próximo vazio e
+        // o workspace 1 fica com `a`.
+        assert!(compositor.move_window_to_workspace(b, &WorkspaceReference::Index(2), true));
+        assert_eq!(compositor.windows.focused().unwrap().id, b);
+        assert_eq!(
+            compositor.workspaces.focused().unwrap().id,
+            compositor.windows.get(b).unwrap().workspace_id
+        );
+        assert_eq!(compositor.workspaces.on_output("HDMI-A-1").len(), 3);
+        // Mover sem seguir (ação do shell): volta `b` ao 1
+        // sem trocar de workspace; o foco fica onde está
+        // (workspace 2, agora vazio -> sem foco preso).
+        assert!(compositor.move_window_to_workspace(b, &WorkspaceReference::Index(1), false));
+        assert_eq!(compositor.windows.focused(), None);
+        assert_eq!(compositor.windows.get(a).unwrap().workspace_id, 1);
+        assert_eq!(compositor.windows.get(b).unwrap().workspace_id, 1);
+        // Destino inexistente: não cria, não move.
+        assert!(!compositor.move_window_to_workspace(b, &WorkspaceReference::Index(9), true));
+        assert_eq!(compositor.windows.get(b).unwrap().workspace_id, 1);
     }
 }

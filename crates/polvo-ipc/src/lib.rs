@@ -26,6 +26,17 @@
 //! não é API-estável entre versões; o Niri do Polvo OS é 26.x e esta
 //! tipagem foi conferida contra a 25.2.0) e eventos desconhecidos
 //! viram `Event::Unknown` com o JSON cru, nunca erro.
+//!
+//! O MESMO formato de fio serve ao IPC do compositor próprio
+//! (ADR 0050): o `polvo-compositor` escuta um socket Unix
+//! (`POLVO_COMPOSITOR_SOCKET`, exportado pela sessão para os
+//! filhos) e fala requisições/respostas/eventos idênticos aos do
+//! Niri, mais dois campos/eventos que o Niri não tem
+//! (`Window::is_minimized` e `Event::OverviewToggle` — o toque
+//! em Super pedindo o overview ao shell). Assim o shell usa um
+//! cliente só (`IpcClient`) para os dois compositores e o
+//! servidor do compositor reutiliza os tipos daqui, sem um
+//! segundo protocolo para manter.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -35,16 +46,35 @@ use polvo_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Variável com o socket IPC do Niri (sessão Niri).
+pub const NIRI_SOCKET_ENV: &str = "NIRI_SOCKET";
+/// Variável com o socket IPC do compositor próprio (a sessão
+/// do `polvo-compositor` a exporta para os filhos — ADR 0050).
+pub const POLVO_SOCKET_ENV: &str = "POLVO_COMPOSITOR_SOCKET";
+
+fn socket_path_from(env: &str) -> Option<String> {
+    std::env::var(env).ok().filter(|v| !v.trim().is_empty())
+}
+
 /// Caminho do socket IPC do Niri, se a sessão o exportou.
 pub fn socket_path() -> Option<String> {
-    std::env::var("NIRI_SOCKET")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+    socket_path_from(NIRI_SOCKET_ENV)
+}
+
+/// Caminho do socket IPC do compositor próprio, se a sessão o
+/// exportou.
+pub fn polvo_socket_path() -> Option<String> {
+    socket_path_from(POLVO_SOCKET_ENV)
 }
 
 /// Há uma sessão Niri neste ambiente? (socket exportado).
 pub fn niri_available() -> bool {
     socket_path().is_some()
+}
+
+/// Há uma sessão do compositor próprio neste ambiente?
+pub fn polvo_available() -> bool {
+    polvo_socket_path().is_some()
 }
 
 /// Janela toplevel, como o Niri a descreve (`niri-ipc` 25.2.0).
@@ -71,6 +101,12 @@ pub struct Window {
     /// Se a janela está flutuante (senão, está no tiling).
     #[serde(default)]
     pub is_floating: bool,
+    /// Se a janela está minimizada. O Niri não expõe isto
+    /// (fica `false` na 1ª geração); o compositor próprio
+    /// expõe de verdade (ADR 0050) — o overview mostra o
+    /// estado real em vez de fingir que a janela está visível.
+    #[serde(default)]
+    pub is_minimized: bool,
 }
 
 impl Window {
@@ -156,13 +192,20 @@ pub enum Event {
     KeyboardLayoutsChanged { keyboard_layouts: KeyboardLayouts },
     /// O layout de teclado ativo trocou.
     KeyboardLayoutSwitched { idx: u8 },
+    /// Pedido para alternar o overview (toque em Super no
+    /// compositor próprio — ADR 0050). O Niri nunca envia
+    /// isto; no shell, abre o overview se fechado e fecha
+    /// se aberto.
+    OverviewToggle,
     /// Qualquer outro evento, com o JSON original intacto.
     Unknown(Value),
 }
 
-/// Forma tipada interna para o parse serde; a conversão para
-/// `Event` preserva variantes desconhecidas como `Unknown`.
-#[derive(Debug, Deserialize)]
+/// Forma tipada interna para o parse/serialização serde; a
+/// conversão para `Event` preserva variantes desconhecidas
+/// como `Unknown`. A serialização é o lado servidor do IPC do
+/// compositor próprio (ADR 0050) — mesmo fio do Niri.
+#[derive(Debug, Serialize, Deserialize)]
 enum EventWire {
     WorkspacesChanged {
         workspaces: Vec<Workspace>,
@@ -193,6 +236,50 @@ enum EventWire {
     KeyboardLayoutSwitched {
         idx: u8,
     },
+    OverviewToggle,
+}
+
+impl Event {
+    /// JSON do evento no fio (uma linha, tagging externo) —
+    /// o lado servidor do IPC do compositor próprio.
+    /// `Unknown` volta a ser o JSON original.
+    pub fn to_json(&self) -> String {
+        let wire = match self {
+            Event::WorkspacesChanged { workspaces } => EventWire::WorkspacesChanged {
+                workspaces: workspaces.clone(),
+            },
+            Event::WorkspaceActivated { id, focused } => EventWire::WorkspaceActivated {
+                id: *id,
+                focused: *focused,
+            },
+            Event::WorkspaceActiveWindowChanged {
+                workspace_id,
+                active_window_id,
+            } => EventWire::WorkspaceActiveWindowChanged {
+                workspace_id: *workspace_id,
+                active_window_id: *active_window_id,
+            },
+            Event::WindowsChanged { windows } => EventWire::WindowsChanged {
+                windows: windows.clone(),
+            },
+            Event::WindowOpenedOrChanged { window } => EventWire::WindowOpenedOrChanged {
+                window: window.clone(),
+            },
+            Event::WindowClosed { id } => EventWire::WindowClosed { id: *id },
+            Event::WindowFocusChanged { id } => EventWire::WindowFocusChanged { id: *id },
+            Event::KeyboardLayoutsChanged { keyboard_layouts } => {
+                EventWire::KeyboardLayoutsChanged {
+                    keyboard_layouts: keyboard_layouts.clone(),
+                }
+            }
+            Event::KeyboardLayoutSwitched { idx } => {
+                EventWire::KeyboardLayoutSwitched { idx: *idx }
+            }
+            Event::OverviewToggle => EventWire::OverviewToggle,
+            Event::Unknown(value) => return value.to_string(),
+        };
+        serde_json::to_string(&wire).unwrap_or_else(|_| "\"OverviewToggle\"".to_string())
+    }
 }
 
 /// Valida e classifica um evento JSON do stream do Niri.
@@ -221,6 +308,7 @@ pub fn parse_event(text: &str) -> Result<Event> {
                 Event::KeyboardLayoutsChanged { keyboard_layouts }
             }
             EventWire::KeyboardLayoutSwitched { idx } => Event::KeyboardLayoutSwitched { idx },
+            EventWire::OverviewToggle => Event::OverviewToggle,
         }),
         Err(_) => Ok(Event::Unknown(value)),
     }
@@ -235,7 +323,7 @@ pub enum WorkspaceReference {
 
 /// Ação do Niri (subconjunto usado pelo shell; grafia igual à do
 /// `niri-ipc` 25.2.0 / `niri msg action`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     /// Fecha uma janela (`None` = a focada).
     CloseWindow {
@@ -275,7 +363,7 @@ impl Action {
 }
 
 /// Requisição ao Niri (uma por conexão, uma linha JSON).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Version,
     Outputs,
@@ -294,6 +382,13 @@ impl Request {
     }
 }
 
+/// Parse de uma requisição no fio — o lado servidor do IPC do
+/// compositor próprio (ADR 0050). JSON/requisição desconhecida
+/// é erro (o servidor responde `{"Err": ...}` e fecha).
+pub fn parse_request(text: &str) -> Result<Request> {
+    serde_json::from_str(text).map_err(|e| Error::Ipc(format!("requisição irreconhecível: {e}")))
+}
+
 /// Resposta bem-sucedida do Niri.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Response {
@@ -305,8 +400,46 @@ pub enum Response {
     FocusedWindow(Option<Window>),
 }
 
-/// Forma tipada interna para o parse da resposta.
-#[derive(Debug, Deserialize)]
+impl Response {
+    /// Linha de resposta no fio (`{"Ok": ...}`) — o lado
+    /// servidor do IPC do compositor próprio.
+    pub fn to_json(&self) -> String {
+        let wire = match self {
+            Response::Handled => ResponseWire::Handled,
+            Response::Version(v) => ResponseWire::Version(v.clone()),
+            Response::Outputs(o) => ResponseWire::Outputs(o.clone()),
+            Response::Workspaces(w) => ResponseWire::Workspaces(w.clone()),
+            Response::Windows(w) => ResponseWire::Windows(w.clone()),
+            Response::FocusedWindow(w) => ResponseWire::FocusedWindow(w.clone()),
+        };
+        serde_json::json!({ "Ok": wire }).to_string()
+    }
+}
+
+/// Resposta `Outputs` a partir de (nome, largura lógica,
+/// altura lógica, escala) — o servidor do compositor próprio
+/// não precisa de `serde_json` direto para montar o JSON.
+pub fn outputs_response(outputs: &[(String, u32, u32, f64)]) -> Response {
+    let values: Vec<Value> = outputs
+        .iter()
+        .map(|(name, width, height, scale)| {
+            serde_json::json!({
+                "name": name,
+                "logical": { "width": width, "height": height },
+                "scale": scale,
+            })
+        })
+        .collect();
+    Response::Outputs(Value::Array(values))
+}
+
+/// Linha de resposta de erro no fio (`{"Err": "..."}`).
+pub fn error_reply_json(message: &str) -> String {
+    serde_json::json!({ "Err": message }).to_string()
+}
+
+/// Forma tipada interna para o parse/serialização da resposta.
+#[derive(Debug, Serialize, Deserialize)]
 enum ResponseWire {
     Handled,
     Version(String),
@@ -349,14 +482,22 @@ pub enum ConnectionState {
     Failed,
 }
 
-/// Cliente do stream de eventos do Niri.
+/// Cliente do stream de eventos de um compositor (Niri ou o
+/// próprio — o fio é o mesmo, ADR 0050).
 ///
 /// Uma conexão longa só de leitura (depois do `EventStream`), com
-/// leitura não-bloqueante por `poll_events()`. Ações usam
-/// `request_once()` (conexão one-shot nova por ação). Reconexão é
+/// leitura não-bloqueante por `poll_events()`. Ações usam uma
+/// conexão one-shot nova por ação (`send_action`). Reconexão é
 /// explícita via `reconnect()`: o stream reenvia o estado completo
 /// ao conectar, então o shell só precisa substituir o estado.
-pub struct NiriClient {
+pub struct IpcClient {
+    /// Nome do backend, para log (`"niri"`, `"polvo-compositor"`).
+    backend: &'static str,
+    /// Variável de ambiente com o caminho do socket (lida a
+    /// cada conexão — a sessão pode exportá-la depois).
+    socket_env: &'static str,
+    /// Caminho fixo do socket (testes); vence a variável.
+    fixed_path: Option<String>,
     stream: Option<UnixStream>,
     reader: Option<BufReader<UnixStream>>,
     /// Bytes lidos que ainda não formaram uma linha completa.
@@ -366,14 +507,79 @@ pub struct NiriClient {
     pub reconnects: u32,
 }
 
-impl NiriClient {
+/// O cliente do Niri (1ª geração) — o mesmo `IpcClient`.
+pub type NiriClient = IpcClient;
+/// O cliente do compositor próprio — o mesmo `IpcClient`.
+pub type PolvoClient = IpcClient;
+
+impl IpcClient {
+    /// Cliente do Niri (`NIRI_SOCKET`).
     pub fn new() -> Self {
+        Self::for_backend("niri", NIRI_SOCKET_ENV)
+    }
+
+    /// Cliente do compositor próprio (`POLVO_COMPOSITOR_SOCKET`).
+    pub fn polvo() -> Self {
+        Self::for_backend("polvo-compositor", POLVO_SOCKET_ENV)
+    }
+
+    /// Cliente para um socket conhecido (testes e quem já
+    /// resolveu o caminho).
+    pub fn with_path(backend: &'static str, path: String) -> Self {
         Self {
+            fixed_path: Some(path),
+            ..Self::for_backend(backend, POLVO_SOCKET_ENV)
+        }
+    }
+
+    fn for_backend(backend: &'static str, socket_env: &'static str) -> Self {
+        Self {
+            backend,
+            socket_env,
+            fixed_path: None,
             stream: None,
             reader: None,
             pending: Vec::new(),
             state: ConnectionState::Disconnected,
             reconnects: 0,
+        }
+    }
+
+    /// Nome do backend (`"niri"` / `"polvo-compositor"`).
+    pub fn backend(&self) -> &'static str {
+        self.backend
+    }
+
+    /// Caminho do socket deste cliente, se conhecido.
+    pub fn socket_path(&self) -> Option<String> {
+        self.fixed_path
+            .clone()
+            .or_else(|| socket_path_from(self.socket_env))
+    }
+
+    /// Fd do stream de eventos, para o `poll()` do loop do
+    /// shell acordar na hora em que um evento chega (sem
+    /// isto, o toque em Super esperaria o timeout de 1 s do
+    /// loop para abrir o overview). `None` sem conexão.
+    pub fn poll_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.stream.as_ref().map(|s| s.as_raw_fd())
+    }
+
+    /// Envia uma ação a este compositor (one-shot).
+    pub fn send_action(&self, action: &Action) -> Result<()> {
+        let path = self.socket_path().ok_or_else(|| {
+            Error::Ipc(format!(
+                "{} não definido: sem sessão {}",
+                self.socket_env, self.backend
+            ))
+        })?;
+        match request_once_to(&path, &Request::Action(action.clone()))? {
+            Response::Handled => Ok(()),
+            other => Err(Error::Ipc(format!(
+                "ação recusada pelo {} (resposta inesperada: {other:?})",
+                self.backend
+            ))),
         }
     }
 
@@ -390,8 +596,12 @@ impl NiriClient {
     /// `poll_events()`. Sem socket, erro `Ipc` (o shell continua
     /// sem janelas/workspaces, não morre).
     pub fn connect_event_stream(&mut self) -> Result<()> {
-        let path = socket_path()
-            .ok_or_else(|| Error::Ipc("NIRI_SOCKET não definido: sem sessão Niri".to_string()))?;
+        let path = self.socket_path().ok_or_else(|| {
+            Error::Ipc(format!(
+                "{} não definido: sem sessão {}",
+                self.socket_env, self.backend
+            ))
+        })?;
         let mut stream = UnixStream::connect(&path)
             .map_err(|e| Error::Ipc(format!("não conectou ao socket {path}: {e}")))?;
         stream
@@ -537,18 +747,25 @@ impl NiriClient {
     }
 }
 
-impl Default for NiriClient {
+impl Default for IpcClient {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Uma requisição one-shot: conecta, envia, lê a resposta e fecha.
-/// Usado para consultas e ações (o padrão do `niri msg`).
+/// Uma requisição one-shot ao Niri: conecta, envia, lê a
+/// resposta e fecha. Usado para consultas e ações (o padrão
+/// do `niri msg`).
 pub fn request_once(request: &Request) -> Result<Response> {
     let path = socket_path()
         .ok_or_else(|| Error::Ipc("NIRI_SOCKET não definido: sem sessão Niri".to_string()))?;
-    let mut stream = UnixStream::connect(&path)
+    request_once_to(&path, request)
+}
+
+/// Uma requisição one-shot a um socket conhecido (o mesmo fio
+/// nos dois compositores — ADR 0050).
+pub fn request_once_to(path: &str, request: &Request) -> Result<Response> {
+    let mut stream = UnixStream::connect(path)
         .map_err(|e| Error::Ipc(format!("não conectou ao socket {path}: {e}")))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -572,12 +789,7 @@ pub fn request_once(request: &Request) -> Result<Response> {
 
 /// Envia uma ação ao Niri (one-shot). Erro se o Niri recusar.
 pub fn send_action(action: &Action) -> Result<()> {
-    match request_once(&Request::Action(action.clone()))? {
-        Response::Handled => Ok(()),
-        other => Err(Error::Ipc(format!(
-            "ação recusada pelo niri (resposta inesperada: {other:?})"
-        ))),
-    }
+    IpcClient::new().send_action(action)
 }
 
 /// Gerenciador de janelas — a abstração do compositor para o shell
@@ -607,11 +819,16 @@ pub trait WindowManager {
     fn reconnect(&mut self) -> Result<()>;
     /// Envia uma ação (foco/fechar/mover/sair) ao compositor.
     fn send_action(&mut self, action: &Action) -> Result<()>;
+    /// Fd para o `poll()` do loop acordar quando um evento
+    /// chega. `None` = sem fd (o loop usa o timeout dele).
+    fn poll_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
 }
 
-impl WindowManager for NiriClient {
+impl WindowManager for IpcClient {
     fn backend_name(&self) -> &'static str {
-        "niri"
+        self.backend()
     }
 
     fn connect_event_stream(&mut self) -> Result<()> {
@@ -631,7 +848,13 @@ impl WindowManager for NiriClient {
     }
 
     fn send_action(&mut self, action: &Action) -> Result<()> {
-        send_action(action)
+        // Método inerente do cliente (socket do backend dele —
+        // Niri ou compositor próprio, conforme a construção).
+        IpcClient::send_action(self, action)
+    }
+
+    fn poll_fd(&self) -> Option<std::os::fd::RawFd> {
+        IpcClient::poll_fd(self)
     }
 }
 
@@ -800,6 +1023,7 @@ mod tests {
             workspace_id: None,
             is_focused: false,
             is_floating: false,
+            is_minimized: false,
         };
         assert_eq!(w.display_title(), "foot");
         let w2 = Window {
@@ -948,5 +1172,118 @@ mod tests {
         assert!(wm.connect_event_stream().is_err());
         assert!(wm.poll_events().unwrap().is_empty());
         assert!(wm.send_action(&Action::FocusWindow { id: 1 }).is_err());
+    }
+    #[test]
+    fn polvo_wire_roundtrips_events_requests_and_replies() {
+        // ADR 0050: o fio do compositor próprio é o mesmo do
+        // Niri — evento serializado pelo servidor parseia de
+        // volta igual no cliente, inclusive os extras que o
+        // Niri não tem (minimizada, OverviewToggle).
+        let window = Window {
+            id: 7,
+            title: Some("Terminal".to_string()),
+            app_id: Some("foot".to_string()),
+            pid: None,
+            workspace_id: Some(2),
+            is_focused: true,
+            is_floating: true,
+            is_minimized: true,
+        };
+        let event = Event::WindowsChanged {
+            windows: vec![window.clone()],
+        };
+        assert_eq!(parse_event(&event.to_json()).unwrap(), event);
+        assert_eq!(
+            parse_event(&Event::OverviewToggle.to_json()).unwrap(),
+            Event::OverviewToggle
+        );
+        assert_eq!(Event::OverviewToggle.to_json(), "\"OverviewToggle\"");
+        // Requisição do cliente parseia no servidor.
+        let request = Request::Action(Action::MoveWindowToWorkspace {
+            window_id: Some(7),
+            reference: WorkspaceReference::Index(3),
+        });
+        assert_eq!(parse_request(&request.to_json()).unwrap(), request);
+        assert_eq!(
+            parse_request("\"EventStream\"").unwrap(),
+            Request::EventStream
+        );
+        assert!(parse_request("{\"Banana\":1}").is_err());
+        // Resposta do servidor parseia no cliente.
+        let reply = Response::Windows(vec![window]);
+        assert_eq!(parse_reply(&reply.to_json()).unwrap(), reply);
+        assert!(matches!(
+            parse_reply(&error_reply_json("sem janela")),
+            Err(Error::Ipc(_))
+        ));
+    }
+
+    #[test]
+    fn polvo_client_talks_to_a_fake_compositor_socket() {
+        // Cliente do compositor próprio contra um servidor
+        // falso num socket Unix real: stream de eventos (com
+        // OverviewToggle) + ação one-shot no mesmo socket.
+        use std::io::Write as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("polvo-ipc-polvo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("polvo.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            // Conexão 1: EventStream.
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "\"EventStream\"");
+            stream.write_all(b"{\"Ok\":\"Handled\"}\n").unwrap();
+            stream
+                .write_all(b"{\"WorkspacesChanged\":{\"workspaces\":[]}}\n")
+                .unwrap();
+            stream.write_all(b"\"OverviewToggle\"\n").unwrap();
+            stream.flush().unwrap();
+            // Conexão 2: ação one-shot (o stream continua aberto).
+            let (mut action_stream, _) = listener.accept().unwrap();
+            action_stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut action_reader = BufReader::new(action_stream.try_clone().unwrap());
+            let mut action_line = String::new();
+            action_reader.read_line(&mut action_line).unwrap();
+            assert_eq!(action_line.trim(), r#"{"Action":{"FocusWindow":{"id":7}}}"#);
+            action_stream.write_all(b"{\"Ok\":\"Handled\"}\n").unwrap();
+            action_stream.flush().unwrap();
+            drop(action_stream);
+            drop(stream);
+        });
+
+        let mut client =
+            IpcClient::with_path("polvo-compositor", path.to_string_lossy().into_owned());
+        assert_eq!(client.backend(), "polvo-compositor");
+        client.connect_event_stream().unwrap();
+        assert!(client.is_connected());
+        assert!(client.poll_fd().is_some());
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            if let Ok(events) = client.poll_events() {
+                got.extend(events);
+            }
+            if got.iter().any(|e| matches!(e, Event::OverviewToggle)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            got.iter().any(|e| matches!(e, Event::OverviewToggle)),
+            "OverviewToggle não chegou: {got:?}"
+        );
+        client.send_action(&Action::FocusWindow { id: 7 }).unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

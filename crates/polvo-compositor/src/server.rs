@@ -124,9 +124,10 @@ use crate::drm_output::{FrameState, OutputCompositor};
 use crate::frame_stats::{stats_path, FrameStats};
 use crate::grab::edges_from_xdg;
 use crate::input::{CompositorInputEvent, PressState, BTN_LEFT};
+use crate::ipc_server::IpcServer;
 use crate::layout;
 use crate::protocols::{surface_logical_size, ProtocolsState};
-use crate::shortcuts::ShortcutMap;
+use crate::shortcuts::{ShortcutMap, SuperTap};
 use crate::surface::{Layer, SurfaceRole, SurfaceState as ModelSurface};
 use crate::window::Placement;
 use crate::window_ops::AltTabState;
@@ -367,6 +368,13 @@ pub struct ServerState {
     pub(crate) shortcuts: ShortcutMap,
     /// Troca de janela em curso (Alt+Tab com Alt pressionado).
     pub(crate) alt_tab: Option<AltTabState>,
+    /// Toque em Super em curso (overview — ADR 0050;
+    /// lógica em `shortcuts::SuperTap`/`window_ops`).
+    pub(crate) super_tap: SuperTap,
+    /// Servidor IPC para o shell como processo separado
+    /// (overview/painel/dock reais — ADR 0050; lógica em
+    /// `ipc_server.rs`, servido no tick do loop).
+    pub(crate) ipc: IpcServer,
     /// Janelas X11 mapeadas → a `X11Surface` (para close/
     /// maximize/geometria pedidos por atalho ou placement).
     pub(crate) x11_surfaces: HashMap<X11Window, X11Surface>,
@@ -459,6 +467,8 @@ impl ServerState {
             protocols: ProtocolsState::new(display_handle),
             shortcuts: ShortcutMap::defaults(),
             alt_tab: None,
+            super_tap: SuperTap::default(),
+            ipc: IpcServer::new(),
             x11_surfaces: HashMap::new(),
         }
     }
@@ -577,6 +587,16 @@ impl ServerState {
     /// `sync_focus` (timer de 16 ms). Sem superfície sob o
     /// cursor, o foco não muda (clique no vazio não desfoca).
     pub fn apply_input(&mut self, event: CompositorInputEvent) {
+        // Super+clique não é toque em Super (overview).
+        if matches!(
+            event,
+            CompositorInputEvent::PointerButton {
+                state: PressState::Pressed,
+                ..
+            }
+        ) {
+            self.super_tap.pointer_button();
+        }
         if let CompositorInputEvent::PointerButton {
             button: BTN_LEFT,
             state: PressState::Pressed,

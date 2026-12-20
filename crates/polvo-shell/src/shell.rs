@@ -328,12 +328,12 @@ impl Shell {
     pub fn connect_niri(&mut self) {
         match self.niri.connect_event_stream() {
             Ok(()) => {
-                log::info!("Niri IPC conectado (event stream)");
+                log::info!("IPC conectado ({}, event stream)", self.niri.backend_name());
                 self.panel.ipc_connected = true;
                 self.dirty.panel = true;
             }
             Err(e) => {
-                log::warn!("sem IPC do Niri ({e}); shell continua sem janelas");
+                log::warn!("sem IPC do compositor ({e}); shell continua sem janelas");
                 self.panel.ipc_connected = false;
             }
         }
@@ -341,6 +341,13 @@ impl Shell {
 
     pub fn niri_connected(&self) -> bool {
         self.niri.is_connected()
+    }
+
+    /// Fd do IPC para o `poll()` do loop acordar quando um
+    /// evento chega (toque em Super -> overview sem esperar
+    /// o timeout de 1 s — ADR 0050).
+    pub fn ipc_poll_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.niri.poll_fd()
     }
 
     /// Aplica um evento do Niri ao estado.
@@ -413,6 +420,17 @@ impl Shell {
                 self.sync_overview();
                 self.dirty.overlay = true;
             }
+            Event::OverviewToggle => {
+                // Toque em Super no compositor próprio
+                // (ADR 0050): alterna o overview. O estado
+                // mostrado é o real — janelas/workspaces já
+                // vieram pelos eventos do IPC.
+                if self.overlay == Some(OverlayKind::Overview) {
+                    self.close_overlay();
+                } else {
+                    self.open_overlay(OverlayKind::Overview);
+                }
+            }
             Event::KeyboardLayoutsChanged { .. }
             | Event::KeyboardLayoutSwitched { .. }
             | Event::Unknown(_) => {}
@@ -468,14 +486,14 @@ impl Shell {
                     // último evento). Sem isto, o painel seguiria
                     // mostrando "conectado" sem nunca reconectar.
                     if !self.niri.is_connected() {
-                        log::warn!("IPC do Niri caiu; tentando reconectar");
+                        log::warn!("IPC do compositor caiu; tentando reconectar");
                         self.panel.ipc_connected = false;
                         self.dirty.panel = true;
                         self.last_reconnect_try = Some(Instant::now());
                     }
                 }
                 Err(e) => {
-                    log::warn!("IPC do Niri caiu ({e}); tentando reconectar");
+                    log::warn!("IPC do compositor caiu ({e}); tentando reconectar");
                     self.panel.ipc_connected = false;
                     self.dirty.panel = true;
                     self.last_reconnect_try = Some(Instant::now());
@@ -489,12 +507,12 @@ impl Shell {
             self.last_reconnect_try = Some(Instant::now());
             match self.niri.reconnect() {
                 Ok(()) => {
-                    log::info!("Niri IPC reconectado");
+                    log::info!("IPC reconectado ({})", self.niri.backend_name());
                     self.panel.ipc_connected = true;
                     self.dirty.panel = true;
                 }
                 Err(e) => {
-                    log::debug!("reconexão ao Niri falhou ({e})");
+                    log::debug!("reconexão ao IPC falhou ({e})");
                 }
             }
         }

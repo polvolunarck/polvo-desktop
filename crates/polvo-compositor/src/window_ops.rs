@@ -32,7 +32,9 @@ use smithay::xwayland::xwm::{X11Surface, X11Window};
 
 use crate::decoration::DecorationMode;
 use crate::grab::WaylandMoveResizeGrab;
-use crate::input::{CompositorInputEvent, PressState, KEY_LEFTALT, KEY_RIGHTALT};
+use crate::input::{
+    CompositorInputEvent, PressState, KEY_LEFTALT, KEY_LEFTMETA, KEY_RIGHTALT, KEY_RIGHTMETA,
+};
 use crate::layout::{self, Edges, Rect};
 use crate::server::ServerState;
 use crate::shortcuts::{ShortcutAction, ShortcutMap};
@@ -83,7 +85,7 @@ impl ServerState {
     /// Tamanho lógico da saída da janela (ou da primária, ou
     /// 1920×1080 sem saída conhecida — o mesmo fallback do
     /// resto do servidor).
-    fn output_size_for_window(&self, window_id: u64) -> (i32, i32) {
+    pub(crate) fn output_size_for_window(&self, window_id: u64) -> (i32, i32) {
         let borrowed = self.compositor.borrow();
         let output_name = borrowed
             .windows()
@@ -564,29 +566,60 @@ impl ServerState {
                 self.after_workspace_switch();
             }
             ShortcutAction::WorkspaceNext => {
-                // Ctrl+Alt+Right no último workspace cria o
-                // seguinte (workspaces dinâmicos, estilo
-                // GNOME/Niri): sem vizinho, vai para o índice
-                // seguinte, que o modelo cria sob demanda.
-                let moved = self.compositor.borrow_mut().focus_workspace_neighbor(1);
-                if !moved {
-                    let index = self
-                        .compositor
-                        .borrow()
-                        .workspaces()
-                        .focused()
-                        .and_then(|ws| self.compositor.borrow().workspaces().index_on_output(ws.id))
-                        .unwrap_or(1);
-                    if index < 9 {
-                        self.compositor
-                            .borrow_mut()
-                            .focus_workspace_by_index(index + 1);
+                // O destino novo é o vazio do fim, que já
+                // existe na lista (ADR 0050): no vazio do fim,
+                // Ctrl+Alt+Right não cria outro atrás dele.
+                self.compositor.borrow_mut().focus_workspace_neighbor(1);
+                self.after_workspace_switch();
+            }
+            ShortcutAction::MoveWindowToWorkspace(index) => {
+                self.move_focused_window_to_index(index);
+            }
+            ShortcutAction::MoveWindowPrevious => {
+                if let Some(index) = self.focused_workspace_index() {
+                    if index > 1 {
+                        self.move_focused_window_to_index(index - 1);
                     }
                 }
-                self.after_workspace_switch();
+            }
+            ShortcutAction::MoveWindowNext => {
+                if let Some(index) = self.focused_workspace_index() {
+                    // No último com janelas, o destino é o
+                    // vazio do fim (índice seguinte, que já
+                    // existe); mover para lá faz nascer o
+                    // próximo vazio.
+                    self.move_focused_window_to_index(index + 1);
+                }
             }
         }
         false
+    }
+
+    /// Índice 1-based do workspace focado na saída dele.
+    fn focused_workspace_index(&self) -> Option<u8> {
+        let borrowed = self.compositor.borrow();
+        borrowed
+            .workspaces()
+            .focused()
+            .and_then(|ws| borrowed.workspaces().index_on_output(ws.id))
+    }
+
+    /// Move a janela focada ao workspace de índice dado,
+    /// seguindo-a (Super+Shift+N — ADR 0050). Índice que
+    /// não existe não faz nada.
+    fn move_focused_window_to_index(&mut self, index: u8) {
+        let Some(window_id) = self.compositor.borrow().windows().focused().map(|w| w.id) else {
+            return;
+        };
+        let moved = self.compositor.borrow_mut().move_window_to_workspace(
+            window_id,
+            &polvo_ipc::WorkspaceReference::Index(index),
+            true,
+        );
+        if moved {
+            log::debug!("janela {window_id} movida ao workspace {index} (seguindo)");
+            self.after_workspace_switch();
+        }
     }
 
     /// Depois de trocar de workspace: dano total (o conteúdo
@@ -613,8 +646,31 @@ impl ServerState {
             self.alt_tab = None;
             return KeyOutcome::Forward;
         }
-        if state != PressState::Pressed {
-            return KeyOutcome::Forward;
+        // Toque em Super (ADR 0050): pressionar e soltar sem
+        // outra tecla/clique no meio alterna o overview do
+        // shell. A tecla continua indo ao cliente focado
+        // (Super sozinho não faz nada nos apps) — quem abre
+        // o overview é o shell, pelo evento IPC.
+        let is_super = code == KEY_LEFTMETA || code == KEY_RIGHTMETA;
+        match state {
+            PressState::Pressed => {
+                let other_keys_down = self
+                    .compositor
+                    .borrow()
+                    .input()
+                    .pressed_keys()
+                    .iter()
+                    .any(|k| *k != KEY_LEFTMETA && *k != KEY_RIGHTMETA);
+                self.super_tap.key_pressed(is_super, other_keys_down);
+            }
+            PressState::Released if is_super => {
+                if self.super_tap.super_released() && self.shortcuts.overview_tap() {
+                    log::debug!("toque em Super: alternar overview");
+                    self.compositor.borrow_mut().request_overview_toggle();
+                }
+                return KeyOutcome::Forward;
+            }
+            PressState::Released => return KeyOutcome::Forward,
         }
         let modifiers = self.compositor.borrow().input().modifiers();
         match self.shortcuts.action_for(code, modifiers) {
@@ -1433,5 +1489,71 @@ mod tests {
         assert_eq!(h.client.client().toplevel_closes, 0);
         assert!(h.client.client().keyboard_keys.len() > before);
         let _ = b;
+    }
+    #[test]
+    fn move_window_shortcuts_follow_and_super_tap_toggles_overview() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.MoveWs");
+        // Um workspace com janela + o vazio do fim.
+        let count = |h: &Harness| {
+            h.state
+                .compositor_handle()
+                .borrow()
+                .workspaces()
+                .on_output("HDMI-A-1")
+                .len()
+        };
+        assert_eq!(count(&h), 2);
+        // Super+Shift+2: move seguindo — janela visível e
+        // focada no workspace 2, nasce o vazio do fim (3 no
+        // total; o 1 vazio do meio some ao sair dele... o
+        // ativo passa a ser o 2, então o 1 é removido e
+        // restam 2: o da janela e o vazio).
+        tap(&mut h, &[SUPER, SHIFT], DIGIT_2);
+        assert_eq!(focused_id(&h), Some(a.id));
+        assert_eq!(h.state.render_plan("HDMI-A-1").len(), 1);
+        assert_eq!(count(&h), 2);
+        // Ctrl+Alt+Shift+Right: move ao vazio do fim seguindo.
+        tap(&mut h, &[CTRL, ALT, SHIFT], RIGHT);
+        assert_eq!(focused_id(&h), Some(a.id));
+        assert_eq!(h.state.render_plan("HDMI-A-1").len(), 1);
+        assert_eq!(count(&h), 2);
+        // Super+9 (inexistente): nada muda.
+        tap(&mut h, &[SUPER], 10);
+        assert_eq!(focused_id(&h), Some(a.id));
+        assert_eq!(count(&h), 2);
+        // Toque em Super sozinho: evento de overview nos
+        // dois canais (embutido e IPC externo).
+        let _ = h.state.compositor_handle().borrow_mut().take_events();
+        let _ = h
+            .state
+            .compositor_handle()
+            .borrow_mut()
+            .take_broadcast_events();
+        key(&mut h, SUPER, true);
+        key(&mut h, SUPER, false);
+        let events = h.state.compositor_handle().borrow_mut().take_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, polvo_ipc::Event::OverviewToggle)),
+            "toque em Super não pediu overview: {events:?}"
+        );
+        let broadcast = h
+            .state
+            .compositor_handle()
+            .borrow_mut()
+            .take_broadcast_events();
+        assert!(broadcast
+            .iter()
+            .any(|e| matches!(e, polvo_ipc::Event::OverviewToggle)));
+        // Super+tecla não é toque: nenhum overview novo.
+        tap(&mut h, &[SUPER], DIGIT_1);
+        let events = h.state.compositor_handle().borrow_mut().take_events();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, polvo_ipc::Event::OverviewToggle)));
     }
 }

@@ -1,19 +1,30 @@
 //! Workspaces do compositor próprio — política documentada e testável.
 //!
-//! Fase 10 (ADR 0018). A política é a do Niri, que o Polvo OS já
-//! usa na 1ª geração:
+//! Fase 10 (ADR 0018), política refeita estilo GNOME na
+//! ADR 0050 (antes era a do Niri):
 //!
-//! - Workspaces são dinâmicos e vivem numa saída: cada saída tem
-//!   pelo menos um workspace; workspace novo é criado quando uma
-//!   janela é movida para um índice/nome sem workspace, ou quando
-//!   o usuário pede.
+//! - Workspaces são dinâmicos e vivem numa saída. Há sempre
+//!   exatamente um workspace vazio no FIM da lista de cada
+//!   saída (o "próximo" para onde ir/abrir janela); quando uma
+//!   janela abre/muda para esse vazio, um novo vazio nasce
+//!   atrás dele.
+//! - Workspace vazio sem nome no meio da lista é removido
+//!   (os índices compactam) — exceto o ativo da saída: fechar
+//!   a última janela do workspace onde você está não te joga
+//!   para outro; ele some quando você sai dele. Workspace
+//!   com nome vazio é mantido (o nome foi pedido de propósito
+//!   via IPC) e workspace com janelas nunca é removido.
+//! - Ir para um índice que não existe não cria nada
+//!   (Super+9 com dois workspaces não faz nada, como no
+//!   GNOME); só o vazio do fim é destino novo.
 //! - O workspace ativo de cada saída é o que está visível nela;
 //!   só um workspace é o focado em todo o compositor.
-//! - Workspaces vazios são podados quando deixam de ser o ativo
-//!   da saída — exceto um vazio por saída, para o usuário sempre
-//!   ter para onde ir. Workspace com janelas nunca é podado.
 //! - O índice (`idx`) é a posição 1-based do workspace na saída;
 //!   o id é estável mesmo se o workspace mudar de saída.
+//!
+//! Quem aplica a política é `normalize_dynamic`, chamada pelo
+//! `Compositor` depois de abrir/fechar/mover janela e de
+//! trocar de workspace.
 
 /// Um workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +194,71 @@ impl WorkspaceSet {
         }
         removed
     }
+
+    /// Remove um workspace pelo id. `false` se não existia.
+    /// Se era o focado/ativo, o foco cai para outro da mesma
+    /// saída (o chamador normaliza em seguida).
+    pub fn remove(&mut self, id: u64) -> bool {
+        let Some(ws) = self.workspaces.remove(&id) else {
+            return false;
+        };
+        if self.active.get(&ws.output) == Some(&id) {
+            self.active.remove(&ws.output);
+            if let Some(next) = self.on_output(&ws.output).first() {
+                self.active.insert(ws.output.clone(), next.id);
+            }
+        }
+        if self.focused == Some(id) {
+            self.focused = self.active.get(&ws.output).copied();
+        }
+        true
+    }
+
+    /// Política dinâmica estilo GNOME (ADR 0050) numa saída:
+    /// remove os vazios sem nome do meio da lista (menos o
+    /// ativo) e garante um vazio no fim. `has_windows` diz se
+    /// o workspace tem janelas. Devolve os ids removidos.
+    /// Idempotente: normalizar de novo não muda nada.
+    pub fn normalize_dynamic(
+        &mut self,
+        output: &str,
+        has_windows: impl Fn(u64) -> bool,
+    ) -> Vec<u64> {
+        if self.on_output(output).is_empty() {
+            self.ensure_output(output);
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        loop {
+            let list = self.on_output(output);
+            let last_id = list.last().map(|w| w.id);
+            let active_id = self.active.get(output).copied();
+            let victim = list.iter().find(|w| {
+                Some(w.id) != last_id
+                    && Some(w.id) != active_id
+                    && w.name.is_none()
+                    && !has_windows(w.id)
+            });
+            match victim {
+                Some(ws) => {
+                    let id = ws.id;
+                    self.remove(id);
+                    removed.push(id);
+                }
+                None => break,
+            }
+        }
+        // Um vazio sempre no fim: se o último tem janelas,
+        // nasce o próximo vazio atrás dele.
+        let last_has_windows = self
+            .on_output(output)
+            .last()
+            .is_some_and(|w| has_windows(w.id));
+        if last_has_windows {
+            self.create(output, None);
+        }
+        removed
+    }
 }
 
 #[cfg(test)]
@@ -231,5 +307,51 @@ mod tests {
         // `d` é o único da eDP-1: nunca é podado, mesmo vazio.
         assert!(set.get(d).is_some());
         assert_eq!(set.get(a).unwrap().output, "HDMI-A-1");
+    }
+
+    #[test]
+    fn dynamic_keeps_one_trailing_empty_and_compacts() {
+        let mut set = WorkspaceSet::new();
+        let a = set.ensure_output("HDMI-A-1");
+        // Vazio único no fim: nada a fazer.
+        assert!(set.normalize_dynamic("HDMI-A-1", |_| false).is_empty());
+        assert_eq!(set.on_output("HDMI-A-1").len(), 1);
+        // Janela no primeiro: nasce o vazio do fim.
+        assert!(set.normalize_dynamic("HDMI-A-1", |id| id == a).is_empty());
+        assert_eq!(set.on_output("HDMI-A-1").len(), 2);
+        let trailing = set.by_index("HDMI-A-1", 2).unwrap().id;
+        // Janela muda para o vazio do fim: o primeiro (vazio,
+        // meio da lista, não ativo) some e nasce outro vazio.
+        assert!(set.activate(trailing));
+        let removed = set.normalize_dynamic("HDMI-A-1", |id| id == trailing);
+        assert_eq!(removed, vec![a]);
+        assert_eq!(set.on_output("HDMI-A-1").len(), 2);
+        assert_eq!(set.by_index("HDMI-A-1", 1).unwrap().id, trailing);
+        assert_eq!(set.focused().unwrap().id, trailing);
+        // Idempotente.
+        assert!(set
+            .normalize_dynamic("HDMI-A-1", |id| id == trailing)
+            .is_empty());
+        assert_eq!(set.on_output("HDMI-A-1").len(), 2);
+    }
+
+    #[test]
+    fn dynamic_keeps_active_empty_and_named_empty() {
+        let mut set = WorkspaceSet::new();
+        let a = set.ensure_output("HDMI-A-1");
+        let b = set.create("HDMI-A-1", None);
+        let web = set.create("HDMI-A-1", Some("web".to_string()));
+        // `a` ativo e vazio (fechou a última janela nele),
+        // `b` vazio no meio, `web` nomeado vazio no fim:
+        // só `b` some; o ativo e o nomeado ficam.
+        let removed = set.normalize_dynamic("HDMI-A-1", |_| false);
+        assert_eq!(removed, vec![b]);
+        assert!(set.get(a).is_some());
+        assert!(set.get(web).is_some());
+        // Ao sair do ativo vazio, ele some na normalização.
+        assert!(set.activate(web));
+        let removed = set.normalize_dynamic("HDMI-A-1", |_| false);
+        assert_eq!(removed, vec![a]);
+        assert_eq!(set.on_output("HDMI-A-1").len(), 1);
     }
 }

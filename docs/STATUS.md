@@ -1,8 +1,10 @@
 # STATUS — Polvo Desktop
 
-Atualizado: 2026-12-20 -03 (compositor próprio com layout
-flutuante estilo GNOME, snap e atalhos configuráveis —
-ADR 0048 e seção no fim deste arquivo; código-fonte
+Atualizado: 2026-12-20 -03 (compositor próprio com
+workspaces dinâmicos estilo GNOME e overview ligado por
+IPC próprio — ADR 0050 e seção no fim deste arquivo;
+antes: layout flutuante/snap/atalhos ADR 0048 e protocolos
+ADR 0049; código-fonte
 publicado em https://github.com/polvolunarck/polvo-desktop;
 Fase 36 fechada na VM e Fase 37 preparada localmente,
 ainda não enviada. Histórico das fases anteriores
@@ -4340,3 +4342,69 @@ cursor visual) — sem QEMU/GPU neste host. Fora de escopo
 mantido: session-lock, dmabuf, menu de janela, tiling,
 multi-monitor; escala da saída ainda sem caminho de
 configuração em produção.
+
+## Compositor: workspaces dinâmicos e overview por IPC (2026-12-20)
+
+Etapa do compositor próprio (ADR 0050), sobre os protocolos
+(ADR 0049). Sem ISO/release nova; só código no repo
+`polvo-desktop`. Sem dependência externa nova.
+
+- **Workspaces dinâmicos estilo GNOME:** sempre um vazio no
+  fim da lista de cada saída (abrir/mover janela para ele faz
+  nascer o próximo); vazio sem nome do meio é removido e os
+  índices compactam, exceto o ativo (fechar a última janela
+  onde você está não te joga para outro workspace; ele some
+  ao sair) e os nomeados via IPC. Índice inexistente não
+  cria nada (Super+9 com dois workspaces não faz nada;
+  Ctrl+Alt+setas param no vazio do fim). Janela nova abre no
+  workspace atual. Trocar foca a janela mais recentemente
+  usada do destino (minimizada não restaura pela troca);
+  workspace vazio desfoca, sem foco preso. Focar janela de
+  outro workspace troca para ele e desminimiza.
+- **Mover janela:** Super+Shift+1..9 e Ctrl+Alt+Shift+setas
+  (configuráveis em `[shortcuts]`: `move_window_prefix`,
+  `move_window_previous`, `move_window_next`), seguindo a
+  janela. A ação do shell via IPC não segue e o foco da
+  origem é corrigido.
+- **Overview ligado ao compositor via IPC próprio:** o
+  compositor escuta `$XDG_RUNTIME_DIR/polvo-compositor.sock`
+  falando o mesmo fio do IPC do Niri (tipos do `polvo-ipc`,
+  mais `is_minimized` e o evento `OverviewToggle`), servido
+  sem bloquear no tick de 16 ms (`ipc_server.rs`); a sessão
+  exporta `POLVO_COMPOSITOR_SOCKET` e o `polvo-shell` do
+  autostart passa a receber janelas/workspaces REAIS
+  (painel/dock/overview deixam de subir vazios na sessão do
+  compositor próprio). Toque em Super (pressionar e soltar
+  sem outra tecla/clique; `overview_tap` na config) alterna
+  o overview; cartões de todos os workspaces com título,
+  app, ícone, workspace e minimizada/em foco; clicar numa
+  janela foca trocando de workspace se preciso e fecha;
+  clicar numa pílula troca e o overview fica aberto; Esc
+  fecha. **Sem miniaturas** (custo/risco no Ironlake —
+  decisão na ADR 0050).
+- **Animações adiadas:** abrir/fechar/troca animados
+  exigiriam interpolar no plano de render e desenhar dois
+  workspaces ao mesmo tempo — invasivo no caminho quente
+  para esta etapa; fica para etapa própria, desligável pela
+  config `animations` existente. Troca continua imediata.
+- **Código novo fora do `server.rs`:** `ipc_server.rs` e a
+  política em `workspace.rs`; servidor só wiring.
+
+**Provado em teste automatizado:** ciclo de vida dinâmico
+(criação do vazio do fim, compactação ao fechar, ativo vazio
+mantido até sair, índice inexistente sem criar), janela nova
+no atual, foco MRU ao trocar e `focus_window` trocando de
+workspace, mover seguindo/sem seguir com foco corrigido,
+atalhos de mover e toque em Super no harness Wayland
+in-process, e o fluxo do overview por socket Unix real
+(cliente IPC de verdade: estado inicial com minimizada,
+focar janela de outro workspace, trocar de workspace,
+requisição inválida com `Err` honesto). Contagens e
+toolchains no relatório da etapa/ADR 0050.
+
+**NÃO provado:** VM e hardware real (toque em Super abrindo
+o overview na tela, cliques com mouse real, shell externo
+com painel/dock/overview visíveis na sessão, Ironlake) —
+sem QEMU/GPU neste host. Multi-monitor continua sem layout
+(política por saída, uma saída de layout). Sem shell
+externo, o toque em Super só registra o pedido.

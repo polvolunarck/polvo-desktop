@@ -29,7 +29,11 @@ O projeto tem duas gerações que coexistem:
   atalhos configuráveis (seção `[shortcuts]` da config), decoração
   do servidor (xdg-decoration, com CSD respeitado), escala
   fracionária com viewporter, xdg-activation, seleção primária
-  entre clientes Wayland e cursor-shape. Ele é uma
+  entre clientes Wayland, cursor-shape, workspaces dinâmicos
+  estilo GNOME (um vazio sempre no fim, mover janela com
+  Super+Shift+1..9) e IPC próprio no mesmo formato do Niri —
+  é por ele que o shell mostra painel, dock e overview (toque
+  em Super) com as janelas reais nesta sessão. Ele é uma
   opção experimental e não substitui o GNOME como sessão padrão atual
   do Polvo OS nem remove a sessão sobre Niri.
 
@@ -52,7 +56,7 @@ polvo-desktop/
 │   ├── polvo-compositor/      compositor Wayland próprio (Smithay)
 │   ├── polvo-config/          configuração TOML
 │   ├── polvo-core/            erros, logs e tipos comuns
-│   ├── polvo-ipc/             IPC com o Niri
+│   ├── polvo-ipc/             IPC com o Niri e com o compositor próprio
 │   ├── polvo-renderer/        cena e abstração de renderização
 │   ├── polvo-renderer-gles/   backend OpenGL ES 2.0
 │   ├── polvo-renderer-software/ backend por software

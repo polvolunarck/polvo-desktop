@@ -51,6 +51,54 @@ pub enum ShortcutAction {
     WorkspacePrevious,
     /// Workspace seguinte na mesma saída.
     WorkspaceNext,
+    /// Mover a janela focada ao workspace de índice 1–9,
+    /// seguindo-a (Super+Shift+1..9 — ADR 0050).
+    MoveWindowToWorkspace(u8),
+    /// Mover a janela focada ao workspace anterior, seguindo.
+    MoveWindowPrevious,
+    /// Mover a janela focada ao workspace seguinte, seguindo.
+    MoveWindowNext,
+}
+
+/// Toque em Super (pressionar e soltar sem outra tecla nem
+/// clique no meio) alterna o overview — a máquina de estado
+/// pura, testável sem servidor (ADR 0050). Qualquer outra
+/// tecla pressionada com o Super segurado cancela o toque
+/// (é um atalho Super+X, não um toque); clique do ponteiro
+/// também cancela (Super+clique não é toque).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SuperTap {
+    /// Super pressionado sozinho, ainda candidato a toque.
+    candidate: bool,
+}
+
+impl SuperTap {
+    /// Tecla pressionada. `is_super` = é o Super/Logo (um
+    /// dos lados); `other_keys_down` = já havia outra tecla
+    /// pressionada antes desta.
+    pub fn key_pressed(&mut self, is_super: bool, other_keys_down: bool) {
+        if is_super {
+            // Segundo Super (outro lado) com o primeiro
+            // segurado continua candidato; Super com outra
+            // tecla já segurada, não.
+            if !other_keys_down {
+                self.candidate = true;
+            }
+        } else {
+            self.candidate = false;
+        }
+    }
+
+    /// Clique do ponteiro cancela o toque.
+    pub fn pointer_button(&mut self) {
+        self.candidate = false;
+    }
+
+    /// Super solto: `true` se foi um toque (alternar o
+    /// overview). Consome o candidato.
+    pub fn super_released(&mut self) -> bool {
+        std::mem::take(&mut self.candidate)
+    }
 }
 
 /// Um atalho resolvido: modificadores exatos + keycode evdev.
@@ -67,6 +115,9 @@ struct Binding {
 #[derive(Debug, Clone, Default)]
 pub struct ShortcutMap {
     bindings: Vec<Binding>,
+    /// Toque em Super alterna o overview (config
+    /// `overview_tap`).
+    overview_tap: bool,
 }
 
 impl ShortcutMap {
@@ -145,6 +196,27 @@ impl ShortcutMap {
             ShortcutAction::WorkspaceNext,
             &mut warnings,
         );
+        if !config.move_window_prefix.trim().is_empty() {
+            for index in 1..=9u8 {
+                let text = format!("{}+{index}", config.move_window_prefix.trim());
+                add(
+                    &text,
+                    ShortcutAction::MoveWindowToWorkspace(index),
+                    &mut warnings,
+                );
+            }
+        }
+        add(
+            &config.move_window_previous,
+            ShortcutAction::MoveWindowPrevious,
+            &mut warnings,
+        );
+        add(
+            &config.move_window_next,
+            ShortcutAction::MoveWindowNext,
+            &mut warnings,
+        );
+        map.overview_tap = config.overview_tap;
         (map, warnings)
     }
 
@@ -160,6 +232,11 @@ impl ShortcutMap {
             .iter()
             .find(|b| b.code == code && b.modifiers == modifiers)
             .map(|b| b.action)
+    }
+
+    /// Toque em Super alterna o overview?
+    pub fn overview_tap(&self) -> bool {
+        self.overview_tap
     }
 
     /// Quantos atalhos resolvidos (para log/teste).
@@ -338,6 +415,47 @@ mod tests {
         assert_eq!(map.action_for(14, ctrl_alt), Some(ShortcutAction::Exit));
         // Casamento exato: Alt+Shift+Q não é Super+Q nem nada.
         assert_eq!(map.action_for(16, mods(false, true, true, false)), None);
+        // Mover janela: Super+Shift+1..9 e Ctrl+Alt+Shift+setas.
+        let logo_shift = mods(false, false, true, true);
+        assert_eq!(
+            map.action_for(2, logo_shift),
+            Some(ShortcutAction::MoveWindowToWorkspace(1))
+        );
+        assert_eq!(
+            map.action_for(10, logo_shift),
+            Some(ShortcutAction::MoveWindowToWorkspace(9))
+        );
+        let ctrl_alt_shift = mods(true, true, true, false);
+        assert_eq!(
+            map.action_for(105, ctrl_alt_shift),
+            Some(ShortcutAction::MoveWindowPrevious)
+        );
+        assert_eq!(
+            map.action_for(106, ctrl_alt_shift),
+            Some(ShortcutAction::MoveWindowNext)
+        );
+        assert!(map.overview_tap());
+    }
+
+    #[test]
+    fn super_tap_only_when_super_alone() {
+        let mut tap = SuperTap::default();
+        // Toque limpo: Super sozinho, solta -> alterna.
+        tap.key_pressed(true, false);
+        assert!(tap.super_released());
+        // Super+tecla: cancela.
+        tap.key_pressed(true, false);
+        tap.key_pressed(false, true);
+        assert!(!tap.super_released());
+        // Super com outra tecla já segurada: não é toque.
+        tap.key_pressed(true, true);
+        assert!(!tap.super_released());
+        // Super+clique: cancela.
+        tap.key_pressed(true, false);
+        tap.pointer_button();
+        assert!(!tap.super_released());
+        // Soltar sem pressionar: nada.
+        assert!(!tap.super_released());
     }
 
     #[test]

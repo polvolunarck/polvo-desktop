@@ -74,16 +74,22 @@ pub fn autostart_disabled_from(value: Option<&str>) -> bool {
 
 /// Ambiente dos filhos: o socket real desta sessão. É o que
 /// faltava — sem `WAYLAND_DISPLAY`, um cliente lançado pela
-/// sessão não sabe onde conectar.
-pub fn child_env(socket_name: &str) -> Vec<(String, String)> {
-    vec![
+/// sessão não sabe onde conectar. `POLVO_COMPOSITOR_SOCKET`
+/// (ADR 0050) é como o `polvo-shell` acha o IPC do
+/// compositor para o overview/painel/dock reais.
+pub fn child_env(socket_name: &str, ipc_socket: Option<&str>) -> Vec<(String, String)> {
+    let mut env = vec![
         ("WAYLAND_DISPLAY".to_string(), socket_name.to_string()),
         ("XDG_SESSION_TYPE".to_string(), "wayland".to_string()),
         (
             "XDG_CURRENT_DESKTOP".to_string(),
             "PolvoCompositor".to_string(),
         ),
-    ]
+    ];
+    if let Some(ipc) = ipc_socket {
+        env.push(("POLVO_COMPOSITOR_SOCKET".to_string(), ipc.to_string()));
+    }
+    env
 }
 
 /// Lança os comandos com o ambiente do socket. Cada sucesso
@@ -91,12 +97,16 @@ pub fn child_env(socket_name: &str) -> Vec<(String, String)> {
 /// outros nem derruba o compositor. Devolve os filhos
 /// lançados (quem chama recolhe com `reap` e mata no fim
 /// da sessão).
-pub fn spawn_commands(commands: &[AutostartCommand], socket_name: &str) -> Vec<AutostartChild> {
+pub fn spawn_commands(
+    commands: &[AutostartCommand],
+    socket_name: &str,
+    ipc_socket: Option<&str>,
+) -> Vec<AutostartChild> {
     let mut children = Vec::new();
     for command in commands {
         let mut cmd = Command::new(&command.program);
         cmd.stdin(Stdio::null());
-        for (key, value) in child_env(socket_name) {
+        for (key, value) in child_env(socket_name, ipc_socket) {
             cmd.env(key, value);
         }
         match cmd.spawn() {
@@ -184,8 +194,15 @@ mod tests {
 
     #[test]
     fn child_env_carries_real_socket_name() {
-        let env = child_env("wayland-3");
+        let env = child_env("wayland-3", Some("/run/user/1000/polvo-compositor.sock"));
         assert!(env.contains(&("WAYLAND_DISPLAY".to_string(), "wayland-3".to_string())));
+        assert!(env.contains(&(
+            "POLVO_COMPOSITOR_SOCKET".to_string(),
+            "/run/user/1000/polvo-compositor.sock".to_string()
+        )));
+        // Sem IPC, a variável não é inventada.
+        let env = child_env("wayland-3", None);
+        assert!(!env.iter().any(|(k, _)| k == "POLVO_COMPOSITOR_SOCKET"));
     }
 
     #[test]
@@ -210,7 +227,7 @@ mod tests {
                 program: PathBuf::from("true"),
             },
         ];
-        let mut children = spawn_commands(&commands, "wayland-9");
+        let mut children = spawn_commands(&commands, "wayland-9", None);
         assert_eq!(children.len(), 1, "só o `true` lançou");
         assert_eq!(children[0].name, "true");
         // O `true` sai na hora; o reap recolhe sem bloquear.
