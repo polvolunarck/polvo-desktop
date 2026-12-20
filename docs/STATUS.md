@@ -4534,3 +4534,61 @@ real, segundo monitor, suspender e voltar travado),
 gtklock real contra o protocolo, dmabuf com cliente
 real no Ironlake/llvmpipe, logind real
 (sinal/`LockedHint`) e swaylock na sessão Niri.
+
+## Compositor: prova na VM com clientes reais (2026-12-20)
+
+Pedido do usuário ("prova", 2026-12-20 16:46 -03).
+Relatório completo e screendumps em
+`docs/evidence/prova-compositor-vm/` (`RELATORIO.md`).
+Método: ISO Fase 36 live no QEMU TCG (virtio-gpu/tablet,
+1280×800), binário atual da árvore instalado na VM por
+disco FAT, sessão LightDM/autologin com usuário de teste
+descartável, entrada HMP sendkey + QMP absoluto. Sem
+ISO/release nova, sem tocar no `polvo-OS`.
+
+**Defeito grave achado e corrigido:** redimensionar o
+`foot` (e abrir o Mousepad GTK) fazia a janela sumir —
+processo vivo e janela no modelo, sem desenho e sem
+recuperação. Causa: `buffer_surfaces` guardava todos os
+buffers da superfície e destruir o buffer substituído
+(double-buffer normal de cliente real) desmapeava a
+superfície inteira. Correção em `server.rs`: só o buffer
+atual fica no mapa; teste de regressão
+`destroying_superseded_buffer_keeps_surface_mapped`
+(falhava antes, passa depois). **477 testes nas duas
+toolchains**, clippy/fmt limpos; binário corrigido
+reinstalado na VM e o resize/GTK passaram.
+
+**Provado na VM (screendump por item):** sessão com
+shell (painel/dock) e `foot` do autostart; GTK real
+(Mousepad CSD) desenhado e digitando; janela flutuante
+centralizada com barra SSD; arrastar pela barra,
+redimensionar pela borda, snap esquerda/direita/topo
+(teclado e arrasto), maximizar/restaurar/minimizar por
+atalho e pelos botões, botão fechar; Alt+Tab (inclusive
+restaurando minimizada) e Alt+F4 com diálogo modal GTK;
+Super+1..9 (9 inexistente é no-op), mover janela de
+workspace seguindo-a com workspace vazio nascendo no
+fim; toque em Super abrindo a overview e clique no
+cartão trocando de workspace/foco; animações visíveis
+em sequência (maximizar e deslize de workspace) e
+desligadas por `animations = false` sem quadro
+interpolado; Super+L com o relógio gigante, senha
+errada recusada e senha certa destravando pelo PAM
+real.
+
+**Defeitos registrados, não corrigidos:** janela CSD
+GTK cresce a cada configure até sair da tela (geometria
+xdg/sombra ignorada); dock atrás de janela
+snap/maximizada; título fantasma no painel ao trocar
+foco; overview só no canto superior esquerdo;
+`active_window_id` do workspace de origem velho no IPC
+após mover janela.
+
+**NÃO provado:** hardware real/Ironlake e suavidade/
+custo das animações; cliente dmabuf real (só anúncio
+do global, 96 formatos); gtklock real, trava por
+inatividade, suspender travado, segundo monitor, ABNT2
+físico; cliente X11 desenhando; fractional-scale,
+viewporter, primary-selection e xdg-activation com
+clientes reais.

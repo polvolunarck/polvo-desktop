@@ -2607,6 +2607,15 @@ impl CompositorHandler for ServerState {
             .unwrap_or_else(|| ("?".to_string(), None));
         match assignment {
             BufferChange::New(buffer) => {
+                // Só o buffer ATUAL da superfície fica no mapa:
+                // o cliente destrói o substituído logo depois
+                // (double-buffer normal, ex.: resize no foot/
+                // GTK) e esse `buffer_destroyed` não pode
+                // desmapear a superfície que já tem buffer novo
+                // (prova na VM, 2026-12-20: a janela sumia para
+                // sempre). Destruir o atual continua
+                // desmapeando (ADR 0035).
+                self.buffer_surfaces.retain(|_, sid| *sid != id);
                 self.buffer_surfaces.insert(buffer.clone(), id);
                 // Primeiro buffer de um toplevel = abertura da
                 // janela (animação de abrir — ADR 0051).
@@ -3950,6 +3959,74 @@ mod tests {
             has_buffer,
             Some(true),
             "o buffer commitado não foi importado (hook pós-commit ausente?)"
+        );
+    }
+
+    /// Prova na VM (2026-12-20): destruir o buffer ANTIGO
+    /// depois de commitar um novo (o double-buffer normal de
+    /// foot/GTK ao redimensionar) NÃO pode desmapear a
+    /// superfície — na VM, a janela sumia da tela para sempre
+    /// (modelo focado, processo vivo, sem buffer), porque o
+    /// `buffer_destroyed` desmapeava por qualquer buffer já
+    /// visto da superfície. Destruir o buffer ATUAL continua
+    /// desmapeando (o caso Firefox/X11 da ADR 0035).
+    #[test]
+    fn destroying_superseded_buffer_keeps_surface_mapped() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let compositor = h
+            .client
+            .bind::<wl_compositor::WlCompositor, ()>("wl_compositor", ());
+        let shm = h.client.bind::<wl_shm::WlShm, ()>("wl_shm", ());
+        let xdg = h
+            .client
+            .bind::<xdg_wm_base::XdgWmBase, ()>("xdg_wm_base", ());
+        let qh = h.client.queue_handle();
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = xdg.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_app_id("org.example.DoubleBuffer".to_string());
+        let (old_buffer, _old_pool) = shm_buffer(&qh, &shm, 200, 100);
+        surface.attach(Some(&old_buffer), 0, 0);
+        surface.commit();
+        h.pump_n(5);
+        let id = h
+            .surface_id_for_app("org.example.DoubleBuffer")
+            .expect("superfície do toplevel");
+        // Buffer novo (outro tamanho, como num resize): o
+        // antigo fica substituído e o cliente o destrói.
+        let (new_buffer, _new_pool) = shm_buffer(&qh, &shm, 240, 120);
+        surface.attach(Some(&new_buffer), 0, 0);
+        surface.commit();
+        h.pump_n(5);
+        old_buffer.destroy();
+        h.pump_n(5);
+        let mapped = h
+            .state
+            .compositor_handle()
+            .borrow()
+            .surfaces()
+            .get(id)
+            .map(|s| s.mapped);
+        assert_eq!(
+            mapped,
+            Some(true),
+            "destruir o buffer substituído desmapeou a superfície"
+        );
+        // Destruir o buffer atual desmapeia (ADR 0035).
+        new_buffer.destroy();
+        h.pump_n(5);
+        let mapped = h
+            .state
+            .compositor_handle()
+            .borrow()
+            .surfaces()
+            .get(id)
+            .map(|s| s.mapped);
+        assert_eq!(
+            mapped,
+            Some(false),
+            "destruir o buffer atual devia desmapear a superfície"
         );
     }
 
