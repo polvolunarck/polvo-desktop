@@ -16,6 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 polvo-core = { path = "../polvo-core" }
+# Atalhos configuráveis + altura do painel (área útil).
+polvo-config = { path = "../polvo-config" }
 polvo-ipc = { path = "../polvo-ipc" }
 polvo-session = { path = "../polvo-session" }
 # Fase 11: a sessão local roda o `polvo-shell` sobre o

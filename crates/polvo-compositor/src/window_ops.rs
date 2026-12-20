@@ -1,0 +1,1381 @@
+//! Operações de janela do servidor: layout flutuante, snap,
+//! maximizar/tela cheia/minimizar, fechar, atalhos e o
+//! início do grab de mover/redimensionar.
+//!
+//! É a cola entre o modelo puro (`window.rs`/`layout.rs`/
+//! `shortcuts.rs`) e o protocolo: aplicar geometria no
+//! modelo, mover a superfície, mandar `configure` ao
+//! cliente xdg (tamanho + estados Activated/Maximized/
+//! Fullscreen/Tiled/Suspended) ou `configure` à janela X11,
+//! marcar dano e manter o foco coerente. Vive fora do
+//! `server.rs` para ele não crescer — lá fica só o wiring
+//! dos handlers.
+//!
+//! Foco (ADRs 0033–0042, sem regressão): este módulo nunca
+//! mexe direto no seat de teclado — ele muda o foco do
+//! MODELO (`Compositor::focus_window`) e o
+//! `refresh_keyboard_focus`/`sync_focus` do servidor faz o
+//! seat seguir, com o seat grudento X11 intacto. Minimizar
+//! ou fechar a focada passa o foco do modelo à próxima
+//! focável (MRU, sem minimizadas) já no modelo; o seat
+//! acompanha no tick seguinte (ou de imediato, quando a
+//! ação vem de atalho — `handle_key` sincroniza no fim).
+
+use smithay::input::pointer::Focus;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::protocol::{wl_output, wl_seat, wl_surface};
+use smithay::utils::{Point, Rectangle, Serial, Size};
+use smithay::wayland::compositor::with_states;
+use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
+use smithay::xwayland::xwm::{X11Surface, X11Window};
+
+use crate::grab::WaylandMoveResizeGrab;
+use crate::input::{CompositorInputEvent, PressState, KEY_LEFTALT, KEY_RIGHTALT};
+use crate::layout::{self, Edges, Rect};
+use crate::server::ServerState;
+use crate::shortcuts::{ShortcutAction, ShortcutMap};
+use crate::surface::SurfaceRole;
+use crate::window::Placement;
+
+/// Resultado de uma tecla tratada pelo compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// Não é atalho: entregar ao cliente focado.
+    Forward,
+    /// Atalho do compositor: consumida, não entregar.
+    Consumed,
+    /// Atalho de saída: encerrar a sessão.
+    Exit,
+}
+
+/// Estado de uma troca de janela em curso (Alt+Tab com o Alt
+/// ainda pressionado): a ordem é fotografada no primeiro
+/// Tab e cada Tab seguinte anda nela, sem reordenar a MRU
+/// no meio — soltar o Alt encerra e a janela escolhida vira
+/// a mais recente. É o comportamento do GNOME.
+#[derive(Debug, Clone)]
+pub(crate) struct AltTabState {
+    /// Janelas candidatas (MRU no início, só workspace
+    /// focado), na ordem de visita.
+    order: Vec<u64>,
+    /// Índice da janela atualmente escolhida em `order`.
+    index: usize,
+}
+
+impl ServerState {
+    /// Aplica a config do usuário: atalhos resolvidos (com
+    /// aviso no log para inválido/duplicado) e altura do
+    /// painel para a área útil do layout.
+    pub fn set_config(&mut self, config: &polvo_config::Config) {
+        let (map, warnings) = ShortcutMap::from_config(&config.shortcuts);
+        for warning in warnings {
+            log::warn!("config: {warning}");
+        }
+        log::info!("atalhos: {} ligados", map.len());
+        self.shortcuts = map;
+        self.compositor
+            .borrow_mut()
+            .set_panel_height(config.panel_height as i32);
+    }
+
+    /// Tamanho lógico da saída da janela (ou da primária, ou
+    /// 1920×1080 sem saída conhecida — o mesmo fallback do
+    /// resto do servidor).
+    fn output_size_for_window(&self, window_id: u64) -> (i32, i32) {
+        let borrowed = self.compositor.borrow();
+        let output_name = borrowed
+            .windows()
+            .get(window_id)
+            .and_then(|w| borrowed.workspaces().get(w.workspace_id))
+            .map(|ws| ws.output.clone())
+            .or_else(|| borrowed.outputs().primary().map(|o| o.name.clone()));
+        output_name
+            .and_then(|name| borrowed.outputs().get(&name).map(|o| o.logical_size()))
+            .map(|(w, h)| (w as i32, h as i32))
+            .unwrap_or((1920, 1080))
+    }
+
+    /// Área útil (saída menos painel) da janela.
+    fn work_area_for_window(&self, window_id: u64) -> Rect {
+        let panel = self.compositor.borrow().panel_height();
+        layout::work_area(self.output_size_for_window(window_id), panel)
+    }
+
+    /// A janela está visível? (workspace ativo da saída dela
+    /// e não minimizada). É o filtro do plano de render e do
+    /// hit-test: janela de outro workspace ou minimizada não
+    /// desenha nem recebe clique.
+    pub(crate) fn window_visible(&self, window_id: u64) -> bool {
+        let borrowed = self.compositor.borrow();
+        let Some(window) = borrowed.windows().get(window_id) else {
+            return false;
+        };
+        if window.minimized {
+            return false;
+        }
+        match borrowed.workspaces().get(window.workspace_id) {
+            Some(ws) => borrowed
+                .workspaces()
+                .active_on(&ws.output)
+                .is_some_and(|active| active.id == ws.id),
+            None => true,
+        }
+    }
+
+    /// A superfície está visível? Layer-shell sempre;
+    /// toplevel/popup/subsuperfície seguem a janela dona
+    /// (pai, no caso de popup/subsuperfície).
+    pub(crate) fn surface_visible(&self, surface_id: u64) -> bool {
+        let role = self
+            .compositor
+            .borrow()
+            .surfaces()
+            .get(surface_id)
+            .map(|s| s.role.clone());
+        match role {
+            Some(SurfaceRole::LayerShell { .. }) | None => true,
+            Some(SurfaceRole::Toplevel) => match self.window_id_for_surface_id(surface_id) {
+                Some(window_id) => self.window_visible(window_id),
+                None => true,
+            },
+            Some(SurfaceRole::Popup { parent }) | Some(SurfaceRole::Subsurface { parent }) => {
+                parent == 0 || self.surface_visible(parent)
+            }
+        }
+    }
+
+    /// Janela do modelo dona de um registro de superfície.
+    fn window_id_for_surface_id(&self, surface_id: u64) -> Option<u64> {
+        let wl_surface = self
+            .surface_ids
+            .iter()
+            .find(|(_, id)| **id == surface_id)
+            .map(|(s, _)| s.clone())?;
+        self.window_ids.get(&wl_surface).copied()
+    }
+
+    /// `wl_surface` da janela do modelo, se houver.
+    fn wl_surface_for_window(&self, window_id: u64) -> Option<wl_surface::WlSurface> {
+        self.window_ids
+            .iter()
+            .find(|(_, wid)| **wid == window_id)
+            .map(|(s, _)| s.clone())
+    }
+
+    /// Manda o `configure` xdg da janela com o tamanho da
+    /// geometria do modelo e os estados do placement/foco.
+    /// Só envia se algo mudou (`send_pending_configure`) —
+    /// mover sem redimensionar não gera configure.
+    pub(crate) fn configure_toplevel(&self, window_id: u64) {
+        let Some(wl_surface) = self.wl_surface_for_window(window_id) else {
+            return;
+        };
+        let Some(toplevel) = self.toplevels.get(&wl_surface) else {
+            return;
+        };
+        let (geometry, placement, minimized, focused) = {
+            let borrowed = self.compositor.borrow();
+            let Some(window) = borrowed.windows().get(window_id) else {
+                return;
+            };
+            (
+                window.geometry,
+                window.placement,
+                window.minimized,
+                window.focused,
+            )
+        };
+        let work = self.work_area_for_window(window_id);
+        let visible = self.window_visible(window_id);
+        toplevel.with_pending_state(|state| {
+            state.size = Some(Size::from((geometry.2.max(0), geometry.3.max(0))));
+            state.bounds = Some(Size::from((work.2.max(0), work.3.max(0))));
+            let set = |state: &mut smithay::wayland::shell::xdg::ToplevelState,
+                       flag: xdg_toplevel::State,
+                       on: bool| {
+                if on {
+                    state.states.set(flag);
+                } else {
+                    state.states.unset(flag);
+                }
+            };
+            set(state, xdg_toplevel::State::Activated, focused && visible);
+            set(
+                state,
+                xdg_toplevel::State::Maximized,
+                placement == Placement::Maximized,
+            );
+            set(
+                state,
+                xdg_toplevel::State::Fullscreen,
+                placement == Placement::Fullscreen,
+            );
+            set(
+                state,
+                xdg_toplevel::State::TiledLeft,
+                placement == Placement::SnappedLeft,
+            );
+            set(
+                state,
+                xdg_toplevel::State::TiledRight,
+                placement == Placement::SnappedRight,
+            );
+            set(state, xdg_toplevel::State::Suspended, minimized || !visible);
+        });
+        toplevel.send_pending_configure();
+    }
+
+    /// Reconfigura todos os toplevels (estados Activated/
+    /// Suspended mudaram com foco/workspace). Só envia
+    /// configure a quem mudou.
+    pub(crate) fn sync_toplevel_states(&self) {
+        let window_ids: Vec<u64> = self.window_ids.values().copied().collect();
+        for window_id in window_ids {
+            self.configure_toplevel(window_id);
+        }
+    }
+
+    /// Aplica uma geometria à janela: modelo, posição da
+    /// superfície (com dano na área antiga e na nova) e
+    /// `configure` ao cliente (xdg ou X11).
+    pub(crate) fn apply_window_geometry(&mut self, window_id: u64, rect: Rect) {
+        let surface_id = self
+            .wl_surface_for_window(window_id)
+            .and_then(|s| self.surface_ids.get(&s).copied());
+        if let Some(id) = surface_id {
+            self.damage_surface(id);
+        }
+        self.compositor
+            .borrow_mut()
+            .set_window_geometry(window_id, rect);
+        if let Some(id) = surface_id {
+            self.compositor
+                .borrow_mut()
+                .surfaces_mut()
+                .set_position(id, rect.0, rect.1);
+            self.damage_surface(id);
+        }
+        // Cliente X11: o X reposiciona de verdade.
+        if let Some(x11) = self.x11_surface_for_window(window_id) {
+            let xrect = Rectangle::new(Point::from((rect.0, rect.1)), Size::from((rect.2, rect.3)));
+            if let Err(e) = x11.configure(Some(xrect)) {
+                log::warn!("xwayland: configure da geometria recusado ({e})");
+            }
+        }
+        self.configure_toplevel(window_id);
+    }
+
+    /// A `X11Surface` mapeada da janela do modelo, se for X11.
+    fn x11_surface_for_window(&self, window_id: u64) -> Option<X11Surface> {
+        let x11_window = self
+            .x11_windows
+            .iter()
+            .find(|(_, wid)| **wid == window_id)
+            .map(|(x, _)| *x)?;
+        self.x11_surfaces.get(&x11_window).cloned()
+    }
+
+    /// Define o placement da janela e aplica a geometria
+    /// dele. Flutuante volta à geometria guardada (ou à
+    /// atual presa à área útil, sem guardada). Restaurar
+    /// também desminimiza. `false` sem janela.
+    pub fn set_window_placement(&mut self, window_id: u64, placement: Placement) -> bool {
+        let Some(window) = self.compositor.borrow().windows().get(window_id).cloned() else {
+            return false;
+        };
+        let work = self.work_area_for_window(window_id);
+        let output = self.output_size_for_window(window_id);
+        let rect = match layout::placement_geometry(placement, work, output) {
+            Some(rect) => rect,
+            None => {
+                layout::clamp_position(window.restore_geometry.unwrap_or(window.geometry), work)
+            }
+        };
+        if window.minimized {
+            self.compositor
+                .borrow_mut()
+                .set_window_minimized(window_id, false);
+        }
+        self.compositor
+            .borrow_mut()
+            .set_window_placement(window_id, placement);
+        self.apply_window_geometry(window_id, rect);
+        // Estados X11 acompanham (maximizado/tela cheia no
+        // _NET_WM_STATE que o cliente lê).
+        if let Some(x11) = self.x11_surface_for_window(window_id) {
+            let _ = x11.set_maximized(placement == Placement::Maximized);
+            let _ = x11.set_fullscreen(placement == Placement::Fullscreen);
+        }
+        log::debug!("janela {window_id}: placement {placement:?} geometria {rect:?}");
+        true
+    }
+
+    /// Maximiza ou restaura (o botão maximizar do cliente e
+    /// o Super+Up quando já maximizada não faz nada — quem
+    /// restaura é o Super+Down; aqui o toggle serve ao
+    /// pedido explícito do cliente).
+    pub fn toggle_maximize(&mut self, window_id: u64) -> bool {
+        let placement = self
+            .compositor
+            .borrow()
+            .windows()
+            .get(window_id)
+            .map(|w| w.placement);
+        match placement {
+            Some(Placement::Maximized) => self.set_window_placement(window_id, Placement::Floating),
+            Some(_) => self.set_window_placement(window_id, Placement::Maximized),
+            None => false,
+        }
+    }
+
+    /// Minimiza a janela: some da tela, o foco do modelo vai
+    /// para a próxima focável e o cliente recebe o estado
+    /// Suspended. `false` sem janela.
+    pub fn minimize_window(&mut self, window_id: u64) -> bool {
+        if self.compositor.borrow().windows().get(window_id).is_none() {
+            return false;
+        }
+        if let Some(id) = self
+            .wl_surface_for_window(window_id)
+            .and_then(|s| self.surface_ids.get(&s).copied())
+        {
+            self.damage_surface(id);
+        }
+        self.compositor
+            .borrow_mut()
+            .set_window_minimized(window_id, true);
+        self.configure_toplevel(window_id);
+        self.sync_toplevel_states();
+        log::debug!("janela {window_id}: minimizada");
+        true
+    }
+
+    /// Restaura uma minimizada e foca-a (Alt+Tab, dock).
+    pub fn restore_window(&mut self, window_id: u64) -> bool {
+        if self.compositor.borrow().windows().get(window_id).is_none() {
+            return false;
+        }
+        // focus_window desminimiza e traz para a frente.
+        self.compositor.borrow_mut().focus_window(window_id);
+        if let Some(id) = self
+            .wl_surface_for_window(window_id)
+            .and_then(|s| self.surface_ids.get(&s).copied())
+        {
+            self.damage_surface(id);
+        }
+        self.configure_toplevel(window_id);
+        true
+    }
+
+    /// Pede o fecho da janela ao cliente (Alt+F4, shell):
+    /// `xdg_toplevel.close` ou fechar a janela X11. A janela
+    /// só sai do modelo quando o cliente a destrói; sem
+    /// cliente conhecido (janela só do modelo), fecha o
+    /// modelo direto. `false` sem janela.
+    pub fn close_window(&mut self, window_id: u64) -> bool {
+        if self.compositor.borrow().windows().get(window_id).is_none() {
+            return false;
+        }
+        if let Some(wl_surface) = self.wl_surface_for_window(window_id) {
+            if let Some(toplevel) = self.toplevels.get(&wl_surface) {
+                toplevel.send_close();
+                log::debug!("janela {window_id}: close pedido ao cliente xdg");
+                return true;
+            }
+        }
+        if let Some(x11) = self.x11_surface_for_window(window_id) {
+            match x11.close() {
+                Ok(()) => {
+                    log::debug!("janela {window_id}: close pedido ao cliente X11");
+                    return true;
+                }
+                Err(e) => log::warn!("xwayland: close recusado ({e})"),
+            }
+        }
+        self.compositor.borrow_mut().close_window(window_id)
+    }
+
+    /// Entrega os pedidos de fecho enfileirados (shell via
+    /// `LocalWindowManager`) aos clientes. Chamado no tick
+    /// (`sync_focus`).
+    pub(crate) fn drain_close_requests(&mut self) {
+        let requests = self.compositor.borrow_mut().take_close_requests();
+        for window_id in requests {
+            self.close_window(window_id);
+        }
+    }
+
+    /// Foca a janela do modelo (desminimiza, traz para a
+    /// frente) e sincroniza o seat de imediato.
+    fn focus_window_now(&mut self, window_id: u64) {
+        self.restore_window(window_id);
+        self.refresh_keyboard_focus();
+        self.sync_toplevel_states();
+    }
+
+    /// Troca de janela estilo Alt+Tab: primeira chamada
+    /// fotografa a ordem MRU do workspace focado e escolhe a
+    /// anterior; chamadas seguintes com o Alt ainda
+    /// pressionado andam na foto. Soltar o Alt encerra
+    /// (`handle_key` limpa o estado).
+    fn switch_window(&mut self, backward: bool) {
+        let workspace_id = self
+            .compositor
+            .borrow()
+            .workspaces()
+            .focused()
+            .map(|ws| ws.id);
+        let Some(workspace_id) = workspace_id else {
+            return;
+        };
+        if self.alt_tab.is_none() {
+            let order: Vec<u64> = {
+                let borrowed = self.compositor.borrow();
+                borrowed
+                    .windows()
+                    .mru()
+                    .into_iter()
+                    .filter(|id| {
+                        borrowed
+                            .windows()
+                            .get(*id)
+                            .is_some_and(|w| w.workspace_id == workspace_id)
+                    })
+                    .collect()
+            };
+            if order.len() < 2 {
+                // Uma só janela e minimizada: o Alt+Tab a
+                // restaura (senão ela ficaria sem caminho de
+                // volta pelo teclado).
+                if let Some(&only) = order.first() {
+                    let minimized = self
+                        .compositor
+                        .borrow()
+                        .windows()
+                        .get(only)
+                        .is_some_and(|w| w.minimized);
+                    if minimized {
+                        self.focus_window_now(only);
+                    }
+                }
+                return;
+            }
+            // Começa na focada (índice dela na foto, em geral
+            // 0) e anda um passo.
+            let focused = self.compositor.borrow().windows().focused().map(|w| w.id);
+            let index = focused
+                .and_then(|id| order.iter().position(|w| *w == id))
+                .unwrap_or(0);
+            self.alt_tab = Some(AltTabState { order, index });
+        }
+        let Some(state) = self.alt_tab.as_mut() else {
+            return;
+        };
+        let len = state.order.len();
+        state.index = if backward {
+            (state.index + len - 1) % len
+        } else {
+            (state.index + 1) % len
+        };
+        let target = state.order[state.index];
+        // Focar reordena a MRU, mas a foto do Alt+Tab não
+        // muda até o Alt soltar — é o que permite andar pela
+        // lista inteira segurando o Alt.
+        self.focus_window_now(target);
+    }
+
+    /// Executa a ação de um atalho. Devolve `true` se a ação
+    /// é encerrar a sessão.
+    fn run_shortcut(&mut self, action: ShortcutAction) -> bool {
+        let focused = self
+            .compositor
+            .borrow()
+            .windows()
+            .focused()
+            .map(|w| (w.id, w.placement));
+        match action {
+            ShortcutAction::Exit => return true,
+            ShortcutAction::SwitchWindow { backward } => self.switch_window(backward),
+            ShortcutAction::CloseWindow => {
+                if let Some((id, _)) = focused {
+                    self.close_window(id);
+                }
+            }
+            ShortcutAction::SnapLeft => {
+                if let Some((id, _)) = focused {
+                    self.set_window_placement(id, Placement::SnappedLeft);
+                }
+            }
+            ShortcutAction::SnapRight => {
+                if let Some((id, _)) = focused {
+                    self.set_window_placement(id, Placement::SnappedRight);
+                }
+            }
+            ShortcutAction::Maximize => {
+                if let Some((id, _)) = focused {
+                    self.set_window_placement(id, Placement::Maximized);
+                }
+            }
+            ShortcutAction::RestoreOrMinimize => {
+                if let Some((id, placement)) = focused {
+                    if placement.is_fixed() {
+                        self.set_window_placement(id, Placement::Floating);
+                    } else {
+                        self.minimize_window(id);
+                        self.refresh_keyboard_focus();
+                    }
+                }
+            }
+            ShortcutAction::Workspace(index) => {
+                self.compositor.borrow_mut().focus_workspace_by_index(index);
+                self.after_workspace_switch();
+            }
+            ShortcutAction::WorkspacePrevious => {
+                self.compositor.borrow_mut().focus_workspace_neighbor(-1);
+                self.after_workspace_switch();
+            }
+            ShortcutAction::WorkspaceNext => {
+                // Ctrl+Alt+Right no último workspace cria o
+                // seguinte (workspaces dinâmicos, estilo
+                // GNOME/Niri): sem vizinho, vai para o índice
+                // seguinte, que o modelo cria sob demanda.
+                let moved = self.compositor.borrow_mut().focus_workspace_neighbor(1);
+                if !moved {
+                    let index = self
+                        .compositor
+                        .borrow()
+                        .workspaces()
+                        .focused()
+                        .and_then(|ws| self.compositor.borrow().workspaces().index_on_output(ws.id))
+                        .unwrap_or(1);
+                    if index < 9 {
+                        self.compositor
+                            .borrow_mut()
+                            .focus_workspace_by_index(index + 1);
+                    }
+                }
+                self.after_workspace_switch();
+            }
+        }
+        false
+    }
+
+    /// Depois de trocar de workspace: dano total (o conteúdo
+    /// da saída muda inteiro), foco do seat e estados dos
+    /// toplevels (Suspended de quem saiu, Activated de quem
+    /// entrou) sincronizados.
+    fn after_workspace_switch(&mut self) {
+        if let Some(output) = self.primary_output_name() {
+            let size = self.output_size_for_window(0);
+            self.damage_output(&output, (0, 0, size.0, size.1));
+        }
+        self.refresh_keyboard_focus();
+        self.sync_toplevel_states();
+    }
+
+    /// Trata uma tecla (keycode evdev puro, já aplicada ao
+    /// modelo de entrada pelo chamador — os modificadores
+    /// lidos daqui já incluem esta tecla). Atalho do
+    /// compositor é consumido; o resto vai para o cliente
+    /// focado por quem chama (`Forward`).
+    pub fn handle_key(&mut self, code: u32, state: PressState) -> KeyOutcome {
+        // Soltar o Alt encerra a troca de janela em curso.
+        if state == PressState::Released && (code == KEY_LEFTALT || code == KEY_RIGHTALT) {
+            self.alt_tab = None;
+            return KeyOutcome::Forward;
+        }
+        if state != PressState::Pressed {
+            return KeyOutcome::Forward;
+        }
+        let modifiers = self.compositor.borrow().input().modifiers();
+        match self.shortcuts.action_for(code, modifiers) {
+            Some(action) => {
+                log::debug!("atalho: evdev={code} ação={action:?}");
+                if self.run_shortcut(action) {
+                    KeyOutcome::Exit
+                } else {
+                    KeyOutcome::Consumed
+                }
+            }
+            None => KeyOutcome::Forward,
+        }
+    }
+
+    /// Inicia o grab de mover/redimensionar pedido pelo
+    /// cliente xdg (`xdg_toplevel.move`/`resize`). O serial
+    /// tem de ser o do clique que iniciou o grab implícito
+    /// do ponteiro sobre esta superfície — pedido sem clique
+    /// válido é recusado (registrado), como manda o
+    /// protocolo.
+    pub(crate) fn start_wayland_grab(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: Option<Edges>,
+    ) {
+        let wl_surface = surface.wl_surface().clone();
+        let Some(window_id) = self.window_ids.get(&wl_surface).copied() else {
+            log::warn!("move/resize de toplevel sem janela no modelo; ignorado");
+            return;
+        };
+        let Some(seat) = smithay::input::Seat::<Self>::from_resource(&seat) else {
+            log::warn!("move/resize com seat desconhecido; ignorado");
+            return;
+        };
+        let Some(pointer) = seat.get_pointer() else {
+            log::warn!("move/resize sem ponteiro no seat; ignorado");
+            return;
+        };
+        if !pointer.has_grab(serial) {
+            log::warn!("move/resize sem grab de ponteiro válido (serial); ignorado");
+            return;
+        }
+        let Some(start_data) = pointer.grab_start_data() else {
+            log::warn!("move/resize sem dados do grab; ignorado");
+            return;
+        };
+        let focus_matches = start_data
+            .focus
+            .as_ref()
+            .is_some_and(|(focus, _)| *focus == wl_surface);
+        if !focus_matches {
+            log::warn!("move/resize de superfície que não é a do clique; ignorado");
+            return;
+        }
+        let Some(window) = self.compositor.borrow().windows().get(window_id).cloned() else {
+            return;
+        };
+        // Tela cheia não se move nem redimensiona arrastando.
+        if window.placement == Placement::Fullscreen {
+            log::debug!("move/resize em tela cheia ignorado (janela {window_id})");
+            return;
+        }
+        // Arrastar maximizada/encaixada pelo título restaura
+        // o tamanho flutuante debaixo do cursor (GNOME).
+        // Redimensionar maximizada não faz nada; encaixada
+        // redimensiona e vira flutuante.
+        let mut start_rect = window.geometry;
+        if window.placement.is_fixed() {
+            match edges {
+                None => {
+                    let restore_size = window
+                        .restore_geometry
+                        .map(|g| (g.2, g.3))
+                        .unwrap_or((start_rect.2 / 2, start_rect.3 / 2));
+                    let work = self.work_area_for_window(window_id);
+                    start_rect = layout::unmaximize_under_pointer(
+                        start_rect,
+                        restore_size,
+                        (start_data.location.x, start_data.location.y),
+                        work,
+                    );
+                    self.compositor
+                        .borrow_mut()
+                        .set_window_placement(window_id, Placement::Floating);
+                    self.apply_window_geometry(window_id, start_rect);
+                }
+                Some(_) if window.placement == Placement::Maximized => {
+                    log::debug!("resize de maximizada ignorado (janela {window_id})");
+                    return;
+                }
+                Some(_) => {
+                    self.compositor
+                        .borrow_mut()
+                        .set_window_placement(window_id, Placement::Floating);
+                }
+            }
+        }
+        // Mínimo/máximo declarados pelo cliente.
+        let (min_size, max_size) = with_states(&wl_surface, |states| {
+            let mut guard = states.cached_state.get::<SurfaceCachedState>();
+            let cached = guard.current();
+            (
+                (cached.min_size.w, cached.min_size.h),
+                (cached.max_size.w, cached.max_size.h),
+            )
+        });
+        // A janela arrastada é a focada e fica na frente.
+        self.compositor.borrow_mut().focus_window(window_id);
+        let grab = WaylandMoveResizeGrab::new(
+            window_id, start_rect, edges, min_size, max_size, start_data,
+        );
+        pointer.set_grab(self, grab, serial, Focus::Keep);
+        log::debug!(
+            "grab de {} iniciado na janela {window_id}",
+            if edges.is_some() {
+                "redimensionar"
+            } else {
+                "mover"
+            }
+        );
+    }
+
+    /// Geometria durante o grab (cada movimento do ponteiro):
+    /// modelo + superfície + configure do tamanho novo.
+    pub(crate) fn apply_grab_geometry(&mut self, window_id: u64, rect: Rect) {
+        self.apply_window_geometry(window_id, rect);
+    }
+
+    /// Fim de um arrasto de mover: snap se o ponteiro soltou
+    /// numa borda; senão, a posição final fica presa à área
+    /// útil alcançável (barra de título visível).
+    pub(crate) fn finish_move_grab(
+        &mut self,
+        window_id: u64,
+        pointer: (f64, f64),
+        drag_start: Rect,
+    ) {
+        let output = self.output_size_for_window(window_id);
+        if let Some(zone) = layout::snap_zone(pointer, output) {
+            self.set_window_placement(window_id, zone.placement());
+            // Restaurar volta para onde o arrasto começou,
+            // não para a posição encostada na borda.
+            self.compositor
+                .borrow_mut()
+                .set_window_restore_geometry(window_id, Some(drag_start));
+            return;
+        }
+        let Some(window) = self.compositor.borrow().windows().get(window_id).cloned() else {
+            return;
+        };
+        let work = self.work_area_for_window(window_id);
+        let clamped = layout::clamp_position(window.geometry, work);
+        if clamped != window.geometry {
+            self.apply_window_geometry(window_id, clamped);
+        }
+    }
+
+    /// Pedidos do xdg-shell de placement (maximize/
+    /// fullscreen/minimize e os inversos), delegados pelos
+    /// handlers do `server.rs`.
+    pub(crate) fn toplevel_placement_request(
+        &mut self,
+        surface: ToplevelSurface,
+        placement: Option<Placement>,
+        output: Option<wl_output::WlOutput>,
+    ) {
+        let _ = output; // saída pedida: o modelo tem uma saída
+                        // de layout (primária); multi-monitor é fase futura.
+        let wl_surface = surface.wl_surface().clone();
+        let Some(window_id) = self.window_ids.get(&wl_surface).copied() else {
+            // Sem janela no modelo ainda (pedido antes do
+            // mapa): responde o configure para o cliente não
+            // travar, sem inventar placement.
+            surface.send_configure();
+            return;
+        };
+        match placement {
+            Some(placement) => {
+                self.set_window_placement(window_id, placement);
+            }
+            None => {
+                // Minimize é `None` aqui (não é placement).
+                self.minimize_window(window_id);
+                self.refresh_keyboard_focus();
+            }
+        }
+    }
+
+    /// Janela X11 mapeada: guarda a superfície para
+    /// close/maximize/geometria futuros e adota a geometria
+    /// que o X deu (flutuante, não a inicial do modelo).
+    pub(crate) fn register_mapped_x11(&mut self, window: X11Window, surface: X11Surface) {
+        self.x11_surfaces.insert(window, surface);
+    }
+
+    /// Janela X11 saiu (desmapa/destruída): esquece a
+    /// superfície guardada.
+    pub(crate) fn forget_x11(&mut self, window: X11Window) {
+        self.x11_surfaces.remove(&window);
+    }
+
+    /// Pedido de placement vindo do XWM (maximize/
+    /// fullscreen/minimize de janela X11).
+    pub(crate) fn x11_placement_request(
+        &mut self,
+        window: X11Surface,
+        placement: Option<Placement>,
+    ) {
+        let Some(window_id) = self.x11_windows.get(&window.window_id()).copied() else {
+            return;
+        };
+        match placement {
+            Some(placement) => {
+                self.set_window_placement(window_id, placement);
+            }
+            None => {
+                self.minimize_window(window_id);
+                self.refresh_keyboard_focus();
+            }
+        }
+    }
+
+    /// Fim de arrasto de mover janela X11: mesmo snap do
+    /// Wayland (o grab X11 chama ao soltar o botão).
+    pub(crate) fn finish_x11_move(
+        &mut self,
+        window: X11Window,
+        pointer: (f64, f64),
+        drag_start: Rect,
+    ) {
+        if let Some(window_id) = self.x11_windows.get(&window).copied() {
+            self.finish_move_grab(window_id, pointer, drag_start);
+        }
+    }
+
+    /// O cliente commitou um buffer de tamanho novo: numa
+    /// janela flutuante, a geometria do modelo acompanha o
+    /// tamanho real (o cliente pode escolher menor que o
+    /// sugerido, ou arredondar para células de terminal).
+    /// Em placement fixo, a geometria é a do placement — o
+    /// buffer fora do tamanho é problema do cliente, não
+    /// motivo para desfazer o snap/maximizar. Sem
+    /// `configure` de volta: seria eco do tamanho que o
+    /// próprio cliente escolheu.
+    pub(crate) fn note_toplevel_buffer_size(
+        &mut self,
+        wl_surface: &wl_surface::WlSurface,
+        width: u32,
+        height: u32,
+    ) {
+        let Some(window_id) = self.window_ids.get(wl_surface).copied() else {
+            return;
+        };
+        let Some(window) = self.compositor.borrow().windows().get(window_id).cloned() else {
+            return;
+        };
+        if window.placement != Placement::Floating {
+            return;
+        }
+        let rect = (
+            window.geometry.0,
+            window.geometry.1,
+            width as i32,
+            height as i32,
+        );
+        if rect != window.geometry && width > 0 && height > 0 {
+            self.compositor
+                .borrow_mut()
+                .set_window_geometry(window_id, rect);
+        }
+    }
+
+    /// Entrada de teclado completa (o que a fonte libinput
+    /// chama): aplica ao modelo, trata atalho e, se não for
+    /// atalho, entrega ao cliente focado. Devolve `true` se
+    /// é para encerrar a sessão.
+    pub fn handle_key_event(&mut self, code: u32, state: PressState) -> bool {
+        self.apply_input(CompositorInputEvent::Key { code, state });
+        match self.handle_key(code, state) {
+            KeyOutcome::Exit => true,
+            KeyOutcome::Consumed => false,
+            KeyOutcome::Forward => {
+                self.send_key(code, state);
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::BTN_LEFT;
+    use crate::server::{same_surface, Harness};
+    use crate::test_client::shm_buffer;
+    use wayland_client::protocol::{wl_compositor, wl_seat, wl_shm, wl_surface as client_surface};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    // Keycodes evdev usados nos atalhos.
+    const CTRL: u32 = 29;
+    const ALT: u32 = 56;
+    const SHIFT: u32 = 42;
+    const SUPER: u32 = 125;
+    const TAB: u32 = 15;
+    const F4: u32 = 62;
+    const Q: u32 = 16;
+    const BACKSPACE: u32 = 14;
+    const LEFT: u32 = 105;
+    const RIGHT: u32 = 106;
+    const UP: u32 = 103;
+    const DOWN: u32 = 108;
+    const DIGIT_1: u32 = 2;
+    const DIGIT_2: u32 = 3;
+
+    struct Window {
+        surface: client_surface::WlSurface,
+        xdg_surface: xdg_surface::XdgSurface,
+        toplevel: xdg_toplevel::XdgToplevel,
+        id: u64,
+    }
+
+    /// Seat com teclado+ponteiro ligados no cliente principal.
+    fn bind_seat(h: &mut Harness) -> wl_seat::WlSeat {
+        let seat = h.client.bind::<wl_seat::WlSeat, ()>("wl_seat", ());
+        let qh = h.client.queue_handle();
+        let _keyboard = seat.get_keyboard(&qh, ());
+        let _pointer = seat.get_pointer(&qh, ());
+        seat
+    }
+
+    /// Janela Wayland mapeada (buffer 800×600) no cliente
+    /// principal, focada no modelo e no seat.
+    fn make_window(h: &mut Harness, app_id: &str) -> Window {
+        let compositor = h
+            .client
+            .bind::<wl_compositor::WlCompositor, ()>("wl_compositor", ());
+        let shm = h.client.bind::<wl_shm::WlShm, ()>("wl_shm", ());
+        let xdg = h
+            .client
+            .bind::<xdg_wm_base::XdgWmBase, ()>("xdg_wm_base", ());
+        let qh = h.client.queue_handle();
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = xdg.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_app_id(app_id.to_string());
+        let (buffer, _pool_fd) = shm_buffer(&qh, &shm, 800, 600);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        h.pump_n(5);
+        h.state.refresh_keyboard_focus();
+        h.pump_n(2);
+        let id = h
+            .windows()
+            .into_iter()
+            .find(|(_, app, _)| app.as_deref() == Some(app_id))
+            .map(|(id, _, _)| id)
+            .expect("janela no modelo");
+        Window {
+            surface,
+            xdg_surface,
+            toplevel,
+            id,
+        }
+    }
+
+    fn geometry(h: &Harness, id: u64) -> Rect {
+        h.state
+            .compositor_handle()
+            .borrow()
+            .windows()
+            .get(id)
+            .expect("janela")
+            .geometry
+    }
+
+    fn placement(h: &Harness, id: u64) -> Placement {
+        h.state
+            .compositor_handle()
+            .borrow()
+            .windows()
+            .get(id)
+            .expect("janela")
+            .placement
+    }
+
+    fn focused_id(h: &Harness) -> Option<u64> {
+        h.state
+            .compositor_handle()
+            .borrow()
+            .windows()
+            .focused()
+            .map(|w| w.id)
+    }
+
+    /// Ponteiro até (x, y) e botão esquerdo pressionado;
+    /// devolve o serial do clique (para move/resize).
+    fn press_at(h: &mut Harness, x: f64, y: f64) -> u32 {
+        h.state
+            .apply_input(CompositorInputEvent::PointerMotion { x, y });
+        h.state.send_pointer_motion(x, y);
+        h.pump_n(2);
+        h.state.apply_input(CompositorInputEvent::PointerButton {
+            button: BTN_LEFT,
+            state: PressState::Pressed,
+        });
+        h.state.send_pointer_button(BTN_LEFT, PressState::Pressed);
+        h.pump_n(2);
+        *h.client
+            .client()
+            .pointer_button_serials
+            .last()
+            .expect("serial do clique")
+    }
+
+    fn drag_to(h: &mut Harness, x: f64, y: f64) {
+        h.state
+            .apply_input(CompositorInputEvent::PointerMotion { x, y });
+        h.state.send_pointer_motion(x, y);
+        h.pump_n(2);
+    }
+
+    fn release(h: &mut Harness) {
+        h.state.apply_input(CompositorInputEvent::PointerButton {
+            button: BTN_LEFT,
+            state: PressState::Released,
+        });
+        h.state.send_pointer_button(BTN_LEFT, PressState::Released);
+        h.pump_n(2);
+    }
+
+    fn key(h: &mut Harness, code: u32, pressed: bool) -> bool {
+        let state = if pressed {
+            PressState::Pressed
+        } else {
+            PressState::Released
+        };
+        let exit = h.state.handle_key_event(code, state);
+        h.pump_n(2);
+        exit
+    }
+
+    fn tap(h: &mut Harness, modifiers: &[u32], code: u32) -> bool {
+        for m in modifiers {
+            key(h, *m, true);
+        }
+        let exit = key(h, code, true);
+        key(h, code, false);
+        for m in modifiers.iter().rev() {
+            key(h, *m, false);
+        }
+        exit
+    }
+
+    #[test]
+    fn new_window_opens_floating_centered_with_cascade() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.A");
+        // Flutuante centralizada na área útil (1920×1080,
+        // painel 32); o tamanho acompanha o buffer do cliente.
+        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        assert_eq!(placement(&h, a.id), Placement::Floating);
+        // O configure inicial sugeriu o tamanho do layout.
+        assert_eq!(h.client.client().toplevel_configures[0], (1200, 698));
+        let b = make_window(&mut h, "org.example.B");
+        // Cascata: a segunda nasce deslocada 24 px.
+        assert_eq!(geometry(&h, b.id), (384, 231, 800, 600));
+        assert_eq!(focused_id(&h), Some(b.id));
+    }
+
+    #[test]
+    fn xdg_move_drag_moves_window_and_snaps_left_on_release() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.Move");
+        let serial = press_at(&mut h, 460.0, 257.0);
+        a.toplevel._move(&seat, serial);
+        h.pump_n(3);
+        drag_to(&mut h, 560.0, 357.0);
+        assert_eq!(geometry(&h, a.id), (460, 307, 800, 600));
+        // Arrasta até a borda esquerda e solta: snap meia tela.
+        drag_to(&mut h, 0.0, 400.0);
+        release(&mut h);
+        assert_eq!(placement(&h, a.id), Placement::SnappedLeft);
+        assert_eq!(geometry(&h, a.id), (0, 32, 960, 1048));
+        // O cliente recebeu configure do tamanho encaixado
+        // com o estado TiledLeft (5).
+        assert_eq!(
+            h.client.client().toplevel_configures.last(),
+            Some(&(960, 1048))
+        );
+        assert!(h
+            .client
+            .client()
+            .toplevel_states
+            .last()
+            .is_some_and(|states| states.contains(&5)));
+    }
+
+    #[test]
+    fn xdg_move_drag_to_top_maximizes_and_right_snaps() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.SnapTop");
+        let serial = press_at(&mut h, 460.0, 257.0);
+        a.toplevel._move(&seat, serial);
+        h.pump_n(3);
+        drag_to(&mut h, 960.0, 0.0);
+        release(&mut h);
+        assert_eq!(placement(&h, a.id), Placement::Maximized);
+        assert_eq!(geometry(&h, a.id), (0, 32, 1920, 1048));
+        // Restaurar pelo atalho volta à geometria flutuante.
+        tap(&mut h, &[SUPER], DOWN);
+        assert_eq!(placement(&h, a.id), Placement::Floating);
+        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        // Snap direito pelo atalho.
+        tap(&mut h, &[SUPER], RIGHT);
+        assert_eq!(placement(&h, a.id), Placement::SnappedRight);
+        assert_eq!(geometry(&h, a.id), (960, 32, 960, 1048));
+        tap(&mut h, &[SUPER], LEFT);
+        assert_eq!(placement(&h, a.id), Placement::SnappedLeft);
+        assert_eq!(geometry(&h, a.id), (0, 32, 960, 1048));
+    }
+
+    #[test]
+    fn xdg_resize_drag_resizes_and_configures_client() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.Resize");
+        // Canto inferior direito da janela (360+800, 207+600).
+        let serial = press_at(&mut h, 1100.0, 750.0);
+        a.toplevel
+            .resize(&seat, serial, xdg_toplevel::ResizeEdge::BottomRight);
+        h.pump_n(3);
+        drag_to(&mut h, 1200.0, 800.0);
+        release(&mut h);
+        assert_eq!(geometry(&h, a.id), (360, 207, 900, 650));
+        assert_eq!(
+            h.client.client().toplevel_configures.last(),
+            Some(&(900, 650))
+        );
+        // Redimensionar pela esquerda além do mínimo para no
+        // mínimo padrão, com o lado direito fixo.
+        let serial = press_at(&mut h, 400.0, 400.0);
+        a.toplevel
+            .resize(&seat, serial, xdg_toplevel::ResizeEdge::Left);
+        h.pump_n(3);
+        drag_to(&mut h, 1400.0, 400.0);
+        release(&mut h);
+        assert_eq!(geometry(&h, a.id), (1060, 207, 200, 650));
+    }
+
+    #[test]
+    fn maximize_fullscreen_minimize_requests_roundtrip() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.States");
+        let b = make_window(&mut h, "org.example.Other");
+        // Maximizar a pedido do cliente.
+        a.toplevel.set_maximized();
+        h.pump_n(3);
+        assert_eq!(placement(&h, a.id), Placement::Maximized);
+        assert_eq!(geometry(&h, a.id), (0, 32, 1920, 1048));
+        assert!(h
+            .client
+            .client()
+            .toplevel_states
+            .last()
+            .is_some_and(|states| states.contains(&1))); // Maximized
+        a.toplevel.unset_maximized();
+        h.pump_n(3);
+        assert_eq!(placement(&h, a.id), Placement::Floating);
+        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        // Tela cheia ignora o painel.
+        a.toplevel.set_fullscreen(None);
+        h.pump_n(3);
+        assert_eq!(placement(&h, a.id), Placement::Fullscreen);
+        assert_eq!(geometry(&h, a.id), (0, 0, 1920, 1080));
+        a.toplevel.unset_fullscreen();
+        h.pump_n(3);
+        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        // Minimizar a focada (b): foco vai para a outra, ela
+        // some do plano de render.
+        assert_eq!(focused_id(&h), Some(b.id));
+        b.toplevel.set_minimized();
+        h.pump_n(3);
+        h.state.sync_focus();
+        h.pump_n(2);
+        assert_eq!(focused_id(&h), Some(a.id));
+        assert!(h
+            .state
+            .keyboard_focus_surface()
+            .as_ref()
+            .is_some_and(|s| same_surface(s, &a.surface)));
+        let plan = h.state.render_plan("HDMI-A-1");
+        assert_eq!(plan.len(), 1, "minimizada fora do plano: {plan:?}");
+        assert!(same_surface(&plan[0].surface, &a.surface));
+    }
+
+    #[test]
+    fn dragging_maximized_window_restores_under_cursor() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.DragMax");
+        tap(&mut h, &[SUPER], UP);
+        assert_eq!(placement(&h, a.id), Placement::Maximized);
+        // O cliente de teste não redimensiona o buffer ao
+        // maximizar (continua 800×600 em (0,32)); o clique é
+        // dentro do buffer, a 700/1920 da largura maximizada.
+        let serial = press_at(&mut h, 700.0, 48.0);
+        a.toplevel._move(&seat, serial);
+        h.pump_n(3);
+        // Restaurada no tamanho flutuante, mantendo a
+        // proporção horizontal do ponto agarrado.
+        assert_eq!(placement(&h, a.id), Placement::Floating);
+        assert_eq!(geometry(&h, a.id), (408, 36, 800, 600));
+        drag_to(&mut h, 1000.0, 200.0);
+        release(&mut h);
+        assert_eq!(geometry(&h, a.id), (708, 188, 800, 600));
+    }
+
+    #[test]
+    fn alt_tab_cycles_mru_and_restores_minimized() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.A");
+        let b = make_window(&mut h, "org.example.B");
+        let c = make_window(&mut h, "org.example.C");
+        assert_eq!(focused_id(&h), Some(c.id));
+        // Alt+Tab: anterior (b); de novo com Alt segurado: a;
+        // de novo: volta a c (foto da ordem, sem reordenar).
+        key(&mut h, ALT, true);
+        key(&mut h, TAB, true);
+        key(&mut h, TAB, false);
+        assert_eq!(focused_id(&h), Some(b.id));
+        key(&mut h, TAB, true);
+        key(&mut h, TAB, false);
+        assert_eq!(focused_id(&h), Some(a.id));
+        key(&mut h, TAB, true);
+        key(&mut h, TAB, false);
+        assert_eq!(focused_id(&h), Some(c.id));
+        key(&mut h, ALT, false);
+        // O seat acompanhou.
+        assert!(h
+            .state
+            .keyboard_focus_surface()
+            .as_ref()
+            .is_some_and(|s| same_surface(s, &c.surface)));
+        // Alt+Shift+Tab anda para trás.
+        key(&mut h, ALT, true);
+        key(&mut h, SHIFT, true);
+        key(&mut h, TAB, true);
+        key(&mut h, TAB, false);
+        key(&mut h, SHIFT, false);
+        key(&mut h, ALT, false);
+        // Para trás a partir da mais recente (c) cai na menos
+        // recente da foto (b).
+        assert_eq!(focused_id(&h), Some(b.id));
+        // Minimizar a focada e voltar a ela pelo Alt+Tab
+        // (andando na foto até ela, que restaura).
+        tap(&mut h, &[SUPER], DOWN);
+        assert_ne!(focused_id(&h), Some(b.id));
+        key(&mut h, ALT, true);
+        key(&mut h, TAB, true);
+        key(&mut h, TAB, false);
+        key(&mut h, TAB, true);
+        key(&mut h, TAB, false);
+        key(&mut h, ALT, false);
+        assert_eq!(focused_id(&h), Some(b.id));
+        assert!(
+            !h.state
+                .compositor_handle()
+                .borrow()
+                .windows()
+                .get(b.id)
+                .unwrap()
+                .minimized
+        );
+    }
+
+    #[test]
+    fn alt_f4_asks_client_to_close_and_focus_falls_to_mru() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.A");
+        let b = make_window(&mut h, "org.example.B");
+        let c = make_window(&mut h, "org.example.C");
+        // Foca a (MRU: a, c, b) e fecha pelo Alt+F4.
+        h.state.compositor_handle().borrow_mut().focus_window(a.id);
+        h.state.refresh_keyboard_focus();
+        h.pump_n(2);
+        tap(&mut h, &[ALT], F4);
+        // O pedido chegou ao cliente; a janela continua no
+        // modelo até o cliente destruí-la.
+        assert_eq!(h.client.client().toplevel_closes, 1);
+        assert_eq!(focused_id(&h), Some(a.id));
+        a.toplevel.destroy();
+        a.xdg_surface.destroy();
+        a.surface.destroy();
+        h.pump_n(3);
+        h.state.sync_focus();
+        h.pump_n(2);
+        // Foco após fechar: a mais recente restante (c), no
+        // modelo e no seat.
+        assert_eq!(focused_id(&h), Some(c.id));
+        assert!(h
+            .state
+            .keyboard_focus_surface()
+            .as_ref()
+            .is_some_and(|s| same_surface(s, &c.surface)));
+        let _ = b;
+    }
+
+    #[test]
+    fn workspace_shortcuts_switch_and_hide_windows() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.Ws");
+        assert_eq!(h.state.render_plan("HDMI-A-1").len(), 1);
+        // Super+2: workspace vazio, janela some do plano e do
+        // foco.
+        tap(&mut h, &[SUPER], DIGIT_2);
+        assert_eq!(focused_id(&h), None);
+        assert!(h.state.render_plan("HDMI-A-1").is_empty());
+        assert!(h.state.keyboard_focus_surface().is_none());
+        // Ctrl+Alt+Left volta; a janela reaparece focada.
+        tap(&mut h, &[CTRL, ALT], LEFT);
+        assert_eq!(focused_id(&h), Some(a.id));
+        assert_eq!(h.state.render_plan("HDMI-A-1").len(), 1);
+        // Ctrl+Alt+Right avança (cria o seguinte se preciso).
+        tap(&mut h, &[CTRL, ALT], RIGHT);
+        assert_eq!(focused_id(&h), None);
+        tap(&mut h, &[SUPER], DIGIT_1);
+        assert_eq!(focused_id(&h), Some(a.id));
+    }
+
+    #[test]
+    fn click_focuses_and_raises_window() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.A");
+        let b = make_window(&mut h, "org.example.B");
+        assert_eq!(focused_id(&h), Some(b.id));
+        // Clique numa área só de A (B nasceu deslocada).
+        press_at(&mut h, 370.0, 215.0);
+        release(&mut h);
+        assert_eq!(focused_id(&h), Some(a.id));
+        // A veio para a frente no plano (fundo → topo).
+        let plan = h.state.render_plan("HDMI-A-1");
+        assert_eq!(plan.len(), 2);
+        assert!(same_surface(&plan[0].surface, &b.surface));
+        assert!(same_surface(&plan[1].surface, &a.surface));
+    }
+
+    #[test]
+    fn exit_shortcuts_and_config_rebind() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let a = make_window(&mut h, "org.example.A");
+        let b = make_window(&mut h, "org.example.B");
+        // Padrões de saída mantidos.
+        assert!(tap(&mut h, &[SUPER], Q));
+        assert!(tap(&mut h, &[CTRL, ALT], BACKSPACE));
+        // Config nova: trocar janela no Super+Tab, fechar
+        // desligado.
+        let mut config = polvo_config::Config::default();
+        config.shortcuts.switch_window = "Super+Tab".to_string();
+        config.shortcuts.close_window = String::new();
+        h.state.set_config(&config);
+        tap(&mut h, &[SUPER], TAB);
+        assert_eq!(focused_id(&h), Some(a.id));
+        // Alt+F4 desligado: a tecla vai para o cliente.
+        let before = h.client.client().keyboard_keys.len();
+        tap(&mut h, &[ALT], F4);
+        assert_eq!(h.client.client().toplevel_closes, 0);
+        assert!(h.client.client().keyboard_keys.len() > before);
+        let _ = b;
+    }
+}

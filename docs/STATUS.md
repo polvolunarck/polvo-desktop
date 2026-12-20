@@ -1,12 +1,12 @@
 # STATUS — Polvo Desktop
 
-Atualizado: 2026-12-20 -03 (código-fonte do Polvo Desktop e
-do compositor próprio auditado e preparado para publicação em
-https://github.com/polvolunarck/polvo-desktop, mas a criação do
-repositório pelo conector GitHub foi recusada com 403; Fase 36 fechada
-na VM e Fase 37 preparada localmente, ainda não enviada. Ver
-"Publicação do código-fonte" e "Fase 37" no fim deste arquivo;
-histórico das fases anteriores preservado abaixo).
+Atualizado: 2026-12-20 -03 (compositor próprio com layout
+flutuante estilo GNOME, snap e atalhos configuráveis —
+ADR 0048 e seção no fim deste arquivo; código-fonte
+publicado em https://github.com/polvolunarck/polvo-desktop;
+Fase 36 fechada na VM e Fase 37 preparada localmente,
+ainda não enviada. Histórico das fases anteriores
+preservado abaixo).
 
 ## Fase atual
 
@@ -4218,3 +4218,69 @@ ISO atual não deve ser usada para instalar.**
   hashes de senha, tokens, chaves privadas, e-mails pessoais e
   caminhos locais sensíveis; nenhum segredo foi encontrado nos
   arquivos publicados.
+
+## Compositor: layout flutuante, snap e atalhos (2026-12-20)
+
+Etapa do compositor próprio (ADR 0048), sobre o snapshot
+publicado `56f125c`. Sem ISO/release nova; só código no
+repo `polvo-desktop`.
+
+- **Layout flutuante estilo GNOME:** janela nova abre
+  flutuante centralizada na área útil (saída menos
+  `panel_height`), ~2/3 da área com teto 1200×800 e
+  cascata de 24 px — não mais tela cheia. Placement por
+  janela (flutuante/snap esquerda/snap direita/maximizada/
+  tela cheia), minimizada sem perder o placement e
+  geometria de restauração guardada.
+- **Mover/redimensionar Wayland:** `xdg_toplevel.move`/
+  `resize` com grab de ponteiro validado pelo serial do
+  clique, mínimo/máximo do cliente respeitados, arrastar
+  maximizada restaura debaixo do cursor. Snap ao soltar
+  na borda (esquerda/direita = meia tela, topo =
+  maximiza), também no grab X11. Maximize/unmaximize/
+  fullscreen/minimize do xdg-shell e do XWM, com estados
+  no `configure` (Activated/Maximized/Fullscreen/Tiled/
+  Suspended).
+- **Atalhos configuráveis** via `[shortcuts]` do
+  `polvo-config` (sem hardcode; inválido/duplicado avisa
+  no log e é ignorado): Alt+Tab/Alt+Shift+Tab pela MRU
+  (foto da ordem enquanto o Alt está pressionado,
+  minimizada restaura), Super+setas snap/maximizar/
+  restaurar-ou-minimizar, Alt+F4 pede o fecho ao cliente,
+  Super+1..9 e Ctrl+Alt+setas trocam de workspace.
+  Super+Q e Ctrl+Alt+Backspace mantidos.
+- **Foco:** clique foca e traz para a frente
+  (empilhamento no modelo); fechar/minimizar a focada
+  passa o foco à mais recentemente usada não minimizada;
+  minimizada/de outro workspace fora do render, do
+  hit-test e do foco de teclado. Seat grudento X11 e
+  fallback de menor id (ADRs 0037/0041) intactos. Fechar
+  pelo shell agora pede o fecho ao cliente em vez de
+  remover o modelo e deixar o cliente órfão.
+- **Código novo fora do `server.rs`:** `layout.rs`
+  (geometria pura), `grab.rs`, `shortcuts.rs` e
+  `window_ops.rs`; `server.rs` só wiring (+114 linhas
+  líquidas, 5.779 → 5.893). Sem dependência externa nova
+  (só `polvo-config`, interna); pins intocados.
+
+**Provado em teste automatizado** (cliente Wayland
+in-process, padrão existente): abertura flutuante
+centralizada com cascata, move com snap esquerdo, snap
+topo/direito/esquerdo, resize com configure e mínimo,
+maximize/fullscreen/minimize a pedido do cliente com
+restauração, arrastar maximizada, Alt+Tab cíclico e
+restaurando minimizada, Alt+F4 + foco após fechar pela
+MRU, atalhos de workspace escondendo/mostrando janela,
+clique focando e trazendo para a frente, atalhos de
+saída e reconfiguração pela config. Números na ADR 0048
+e no relatório da etapa.
+
+**NÃO provado:** VM e hardware real (arrastar com mouse
+real, snap visual, clientes reais como foot/GTK/
+Chromium, Ironlake) — sem QEMU neste host e com o botão
+do mouse da VM nunca provado chegando ao libinput
+(Fases 17–23), a prova visual fica pendente para a VM/
+hardware; não declarar funcionando no alvo antes disso.
+Fora de escopo mantido: animações, tela de bloqueio,
+dmabuf, xdg-decoration/fractional-scale/viewporter,
+tiling, layout multi-monitor.

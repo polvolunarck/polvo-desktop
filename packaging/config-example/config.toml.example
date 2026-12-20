@@ -36,3 +36,28 @@ accent = "teal"
 # Favoritos do dock: ids de arquivos .desktop (ex.: "foot",
 # "org.gnome.Epiphany"). Ids desconhecidos são ignorados, nunca erro.
 favorites = []
+
+# Atalhos de teclado do compositor próprio (seção
+# [shortcuts]). Formato "Mod+Tecla" (Ctrl, Alt, Shift,
+# Super + letra/dígito/Tab/Left/Right/Up/Down/F1-F12...).
+# String vazia desliga o atalho. Atalho inválido ou
+# duplicado é ignorado com aviso no log da sessão.
+[shortcuts]
+# Encerrar a sessão (qualquer um da lista).
+exit = ["Super+Q", "Ctrl+Alt+Backspace"]
+# Trocar de janela / sentido inverso.
+switch_window = "Alt+Tab"
+switch_window_backward = "Alt+Shift+Tab"
+# Fechar a janela focada.
+close_window = "Alt+F4"
+# Encaixar na metade esquerda/direita, maximizar,
+# restaurar ou minimizar.
+snap_left = "Super+Left"
+snap_right = "Super+Right"
+maximize = "Super+Up"
+restore_or_minimize = "Super+Down"
+# Prefixo para ir ao workspace 1-9 (Super+1 .. Super+9).
+workspace_prefix = "Super"
+# Workspace anterior/seguinte.
+workspace_previous = "Ctrl+Alt+Left"
+workspace_next = "Ctrl+Alt+Right"

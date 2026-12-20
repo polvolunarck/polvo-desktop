@@ -23,7 +23,10 @@ O projeto tem duas gerações que coexistem:
   próprios.
 - **Compositor próprio:** `polvo-compositor`, escrito em Rust com
   Smithay, com backend DRM/KMS/GBM/EGL, libinput, libseat, XWayland,
-  seleção X11↔Wayland e sessão própria no seletor de login. Ele é uma
+  seleção X11↔Wayland e sessão própria no seletor de login. Layout
+  flutuante estilo GNOME: janela centralizada, mover/redimensionar
+  Wayland e X11, snap nas bordas, maximizar/tela cheia/minimizar e
+  atalhos configuráveis (seção `[shortcuts]` da config). Ele é uma
   opção experimental e não substitui o GNOME como sessão padrão atual
   do Polvo OS nem remove a sessão sobre Niri.
 

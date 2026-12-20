@@ -38,6 +38,13 @@ pub(crate) struct ClientState {
     pub layer_configures: Vec<(u32, u32, u32)>,
     /// (largura, altura) de cada `configure` do toplevel.
     pub toplevel_configures: Vec<(i32, i32)>,
+    /// Quantos `close` do toplevel o servidor pediu.
+    pub toplevel_closes: u32,
+    /// Estados de cada `configure` do toplevel (bits crus do
+    /// `xdg_toplevel.state`: 1=Maximized, 2=Fullscreen,
+    /// 3=Resizing, 4=Activated, 5=TiledLeft, 6=TiledRight,
+    /// 7=TiledTop, 8=TiledBottom, 9=Suspended).
+    pub toplevel_states: Vec<Vec<u32>>,
     /// (serial, superfície) de cada `enter` do teclado.
     pub keyboard_enters: Vec<(u32, wl_surface::WlSurface)>,
     /// Quantos `leave` do teclado.
@@ -54,6 +61,9 @@ pub(crate) struct ClientState {
     pub pointer_motions: Vec<(f64, f64)>,
     /// (botão, estado) de cada `button` do ponteiro.
     pub pointer_buttons: Vec<(u32, u32)>,
+    /// Serial de cada `button` do ponteiro (o `move`/`resize`
+    /// do xdg-shell exige o serial do clique).
+    pub pointer_button_serials: Vec<u32>,
     /// (eixo, valor) de cada `axis` do ponteiro (eixo 0 =
     /// vertical, 1 = horizontal).
     pub pointer_axes: Vec<(u32, f64)>,
@@ -224,12 +234,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
                 ..
             } => state.pointer_motions.push((surface_x, surface_y)),
             wl_pointer::Event::Button {
+                serial,
                 button,
                 state: button_state,
                 ..
-            } => state
-                .pointer_buttons
-                .push((button, u32::from(button_state))),
+            } => {
+                state
+                    .pointer_buttons
+                    .push((button, u32::from(button_state)));
+                state.pointer_button_serials.push(serial);
+            }
             wl_pointer::Event::Axis { axis, value, .. } => {
                 state.pointer_axes.push((u32::from(axis), value));
             }
@@ -443,9 +457,17 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
             xdg_toplevel::Event::Configure {
                 width,
                 height,
-                states: _,
-            } => state.toplevel_configures.push((width, height)),
-            xdg_toplevel::Event::Close => {}
+                states,
+            } => {
+                state.toplevel_configures.push((width, height));
+                state.toplevel_states.push(
+                    states
+                        .chunks_exact(4)
+                        .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect(),
+                );
+            }
+            xdg_toplevel::Event::Close => state.toplevel_closes += 1,
             _ => {}
         }
     }

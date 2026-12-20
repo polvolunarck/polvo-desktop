@@ -19,10 +19,11 @@ use polvo_ipc::{Action, Event, WindowManager, WorkspaceReference};
 
 use crate::backend;
 use crate::input::{CompositorInputEvent, InputState};
+use crate::layout;
 use crate::output::{OutputSet, OutputState};
 use crate::session::CompositorSession;
 use crate::surface::SurfaceRegistry;
-use crate::window::{CompositorWindow, WindowManagerState};
+use crate::window::{CompositorWindow, Placement, WindowManagerState};
 use crate::workspace::{Workspace, WorkspaceSet};
 
 /// O compositor próprio (estado; sem loop de eventos nesta fase).
@@ -36,6 +37,14 @@ pub struct Compositor {
     pending: VecDeque<Event>,
     previous_workspace: Option<u64>,
     shutdown_requested: bool,
+    /// Altura do painel superior (config), para a área útil
+    /// do layout flutuante (`layout::work_area`).
+    panel_height: i32,
+    /// Pedidos de fecho de janela (shell/Alt+F4) aguardando o
+    /// servidor pedir o fecho ao cliente (`send_close`): o
+    /// modelo não fecha a janela por conta própria — quem
+    /// fecha é o cliente, ao destruir o toplevel.
+    close_requests: VecDeque<u64>,
 }
 
 impl Compositor {
@@ -51,6 +60,8 @@ impl Compositor {
             pending: VecDeque::new(),
             previous_workspace: None,
             shutdown_requested: false,
+            panel_height: polvo_config::Config::default().panel_height as i32,
+            close_requests: VecDeque::new(),
         }
     }
 
@@ -145,17 +156,25 @@ impl Compositor {
                     .unwrap_or_else(|| "HDMI-A-1".to_string());
                 self.workspaces.ensure_output(&output)
             });
+        // Cascata: quantas janelas o workspace já tinha antes
+        // desta (a nova nasce deslocada, não em cima da outra).
+        let cascade = self.windows.windows_on(workspace).len();
         let id = self.windows.open(app_id, title, workspace);
         self.workspaces.set_active_window(workspace, Some(id));
-        // Geometria inicial: tela cheia na saída do workspace
-        // (layout de verdade é fase futura; o XWayland e o
-        // mover/redimensionar atualizam a geometria depois).
-        // Sem saída/modo conhecido, fica (0, 0, 0, 0).
+        // Geometria inicial: flutuante centralizada na área
+        // útil da saída do workspace (layout estilo GNOME —
+        // não mais tela cheia). Sem saída/modo conhecido,
+        // fica (0, 0, 0, 0) até o primeiro `set_geometry`.
         let geometry = self
             .workspaces
             .get(workspace)
             .and_then(|ws| self.outputs.get(&ws.output))
-            .and_then(|o| o.current().map(|m| (0, 0, m.width as i32, m.height as i32)))
+            .map(|o| {
+                let logical = o.logical_size();
+                let work =
+                    layout::work_area((logical.0 as i32, logical.1 as i32), self.panel_height);
+                layout::initial_geometry(work, cascade)
+            })
             .unwrap_or((0, 0, 0, 0));
         self.windows.set_geometry(id, geometry);
         if let Some(window) = self.windows.get(id) {
@@ -186,8 +205,14 @@ impl Compositor {
         true
     }
 
-    /// Foca uma janela. `false` se não existe.
+    /// Foca uma janela. `false` se não existe. Focar uma
+    /// minimizada restaura-a (clique no dock/overview,
+    /// Alt+Tab) — é o comportamento do GNOME.
     pub fn focus_window(&mut self, id: u64) -> bool {
+        if self.windows.get(id).is_none() {
+            return false;
+        }
+        self.windows.set_minimized(id, false);
         if !self.windows.focus(id) {
             return false;
         }
@@ -364,6 +389,77 @@ impl Compositor {
         true
     }
 
+    /// Altura do painel superior (config) para a área útil.
+    pub fn set_panel_height(&mut self, panel_height: i32) {
+        self.panel_height = panel_height.max(0);
+    }
+
+    /// Altura do painel superior em uso.
+    pub fn panel_height(&self) -> i32 {
+        self.panel_height
+    }
+
+    /// Define o placement de uma janela (snap/maximizar/tela
+    /// cheia/flutuante), avisando o shell. A geometria do
+    /// placement é aplicada pelo servidor (`window_ops`).
+    pub fn set_window_placement(&mut self, id: u64, placement: Placement) -> bool {
+        if !self.windows.set_placement(id, placement) {
+            return false;
+        }
+        if let Some(window) = self.windows.get(id) {
+            self.pending.push_back(Event::WindowOpenedOrChanged {
+                window: ipc_window(window),
+            });
+        }
+        self.emit_windows_changed();
+        true
+    }
+
+    /// Define a geometria guardada para restaurar.
+    pub fn set_window_restore_geometry(
+        &mut self,
+        id: u64,
+        geometry: Option<(i32, i32, i32, i32)>,
+    ) -> bool {
+        self.windows.set_restore_geometry(id, geometry)
+    }
+
+    /// Minimiza/restaura uma janela, avisando o shell.
+    pub fn set_window_minimized(&mut self, id: u64, minimized: bool) -> bool {
+        if !self.windows.set_minimized(id, minimized) {
+            return false;
+        }
+        if let Some(window) = self.windows.get(id) {
+            self.pending.push_back(Event::WindowOpenedOrChanged {
+                window: ipc_window(window),
+            });
+        }
+        self.emit_windows_changed();
+        true
+    }
+
+    /// Pede o fecho de uma janela: o pedido entra na fila e
+    /// o servidor o entrega ao cliente (`xdg_toplevel.close`
+    /// / fechar a janela X11) no próximo tick. A janela só
+    /// sai do modelo quando o cliente a destrói — fechar por
+    /// conta própria deixaria o cliente órfão com a
+    /// superfície viva. `false` se a janela não existe.
+    pub fn request_close_window(&mut self, id: u64) -> bool {
+        if self.windows.get(id).is_none() {
+            return false;
+        }
+        if !self.close_requests.contains(&id) {
+            self.close_requests.push_back(id);
+        }
+        true
+    }
+
+    /// Pedidos de fecho pendentes (drena a fila; o servidor
+    /// chama no tick).
+    pub fn take_close_requests(&mut self) -> Vec<u64> {
+        self.close_requests.drain(..).collect()
+    }
+
     /// Aplica um evento de entrada ao modelo.
     pub fn apply_input(&mut self, event: CompositorInputEvent) {
         self.input.apply(event);
@@ -390,15 +486,29 @@ impl Compositor {
         if let Some(prev) = previous {
             self.previous_workspace = Some(prev);
         }
-        // O foco de janela segue o workspace: foca a janela ativa
-        // dele, ou desfoca se estiver vazio.
-        let target = self.workspaces.get(id).and_then(|ws| ws.active_window_id);
+        // O foco de janela segue o workspace: foca a janela
+        // ativa dele se ela estiver visível; minimizada (ou
+        // sumida) cai para a próxima focável do workspace;
+        // vazio desfoca. Trocar de workspace nunca restaura
+        // uma minimizada por conta própria.
+        let target = self
+            .workspaces
+            .get(id)
+            .and_then(|ws| ws.active_window_id)
+            .filter(|window_id| {
+                self.windows
+                    .get(*window_id)
+                    .is_some_and(|w| !w.minimized && w.workspace_id == id)
+            })
+            .or_else(|| self.windows.next_focusable(id, None));
         match target {
             Some(window_id) => {
                 self.windows.focus(window_id);
+                self.workspaces.set_active_window(id, Some(window_id));
             }
             None => {
                 self.windows.defocus();
+                self.workspaces.set_active_window(id, None);
             }
         }
         self.pending
@@ -540,11 +650,15 @@ impl WindowManager for LocalWindowManager {
         let mut compositor = self.compositor.borrow_mut();
         let ok = match action {
             Action::FocusWindow { id } => compositor.focus_window(*id),
-            Action::CloseWindow { id: Some(id) } => compositor.close_window(*id),
+            // Fechar pelo shell pede o fecho ao cliente (fila
+            // drenada pelo servidor no tick) — não fecha o
+            // modelo por conta própria, senão o cliente fica
+            // órfão com a superfície viva.
+            Action::CloseWindow { id: Some(id) } => compositor.request_close_window(*id),
             Action::CloseWindow { id: None } => {
                 let id = compositor.windows.focused().map(|w| w.id);
                 match id {
-                    Some(id) => compositor.close_window(id),
+                    Some(id) => compositor.request_close_window(id),
                     None => false,
                 }
             }

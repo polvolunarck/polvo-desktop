@@ -32,6 +32,63 @@ pub struct Config {
     /// Cor de destaque: "teal" (padrão), "purple", "orange" ou
     /// "blue" (Fase 6; o shell lê via `Theme::from_config`).
     pub accent: String,
+    /// Atalhos de teclado do compositor próprio (seção
+    /// `[shortcuts]`; o compositor lê via `ShortcutMap`).
+    pub shortcuts: ShortcutsConfig,
+}
+
+/// Atalhos de teclado do compositor próprio, no formato
+/// `"Mod+Tecla"` (ex.: `"Alt+Tab"`, `"Super+Left"`). String
+/// vazia desliga o atalho. A resolução (nomes de tecla,
+/// duplicados, inválidos) é do compositor
+/// (`crates/polvo-compositor/src/shortcuts.rs`): aqui só
+/// vivem os textos, para o TOML ser a única fonte.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsConfig {
+    /// Encerrar a sessão (volta ao greeter). Lista: qualquer
+    /// um deles encerra.
+    pub exit: Vec<String>,
+    /// Trocar de janela (janelas recentes, estilo Alt+Tab).
+    pub switch_window: String,
+    /// Trocar de janela no sentido inverso.
+    pub switch_window_backward: String,
+    /// Fechar a janela focada.
+    pub close_window: String,
+    /// Encaixar a janela focada na metade esquerda.
+    pub snap_left: String,
+    /// Encaixar a janela focada na metade direita.
+    pub snap_right: String,
+    /// Maximizar a janela focada.
+    pub maximize: String,
+    /// Restaurar (se maximizada/encaixada) ou minimizar
+    /// (se flutuante) a janela focada.
+    pub restore_or_minimize: String,
+    /// Prefixo de modificadores para ir ao workspace 1–9
+    /// (ex.: `"Super"` = Super+1 .. Super+9). Vazio desliga.
+    pub workspace_prefix: String,
+    /// Workspace anterior na mesma saída.
+    pub workspace_previous: String,
+    /// Workspace seguinte na mesma saída.
+    pub workspace_next: String,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            exit: vec!["Super+Q".to_string(), "Ctrl+Alt+Backspace".to_string()],
+            switch_window: "Alt+Tab".to_string(),
+            switch_window_backward: "Alt+Shift+Tab".to_string(),
+            close_window: "Alt+F4".to_string(),
+            snap_left: "Super+Left".to_string(),
+            snap_right: "Super+Right".to_string(),
+            maximize: "Super+Up".to_string(),
+            restore_or_minimize: "Super+Down".to_string(),
+            workspace_prefix: "Super".to_string(),
+            workspace_previous: "Ctrl+Alt+Left".to_string(),
+            workspace_next: "Ctrl+Alt+Right".to_string(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -45,6 +102,7 @@ impl Default for Config {
             show_seconds: false,
             dock_size: 64,
             accent: "teal".to_string(),
+            shortcuts: ShortcutsConfig::default(),
         }
     }
 }
@@ -138,6 +196,11 @@ impl Config {
                 "dock_size fora do intervalo (32–128): {}",
                 self.dock_size
             )));
+        }
+        if self.shortcuts.exit.iter().any(|e| e.trim().is_empty()) {
+            return Err(Error::Config(
+                "shortcuts.exit com entrada vazia (remova a entrada para desligar)".to_string(),
+            ));
         }
         if !matches!(self.accent.as_str(), "teal" | "purple" | "orange" | "blue") {
             return Err(Error::Config(format!("accent inválido: {}", self.accent)));
@@ -253,5 +316,26 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn shortcuts_have_gnome_defaults_and_parse_from_toml() {
+        let cfg = Config::from_str("").unwrap();
+        assert_eq!(cfg.shortcuts.switch_window, "Alt+Tab");
+        assert_eq!(cfg.shortcuts.close_window, "Alt+F4");
+        assert_eq!(cfg.shortcuts.exit.len(), 2);
+        cfg.validate().unwrap();
+        let cfg =
+            Config::from_str("[shortcuts]\nswitch_window = \"Super+Tab\"\nclose_window = \"\"\n")
+                .unwrap();
+        assert_eq!(cfg.shortcuts.switch_window, "Super+Tab");
+        assert_eq!(cfg.shortcuts.close_window, "");
+        // Os demais padrões continuam.
+        assert_eq!(cfg.shortcuts.snap_left, "Super+Left");
+        cfg.validate().unwrap();
+        // Roundtrip pela serialização preserva a seção.
+        let text = toml::to_string(&cfg).unwrap();
+        let back = Config::from_str(&text).unwrap();
+        assert_eq!(back, cfg);
     }
 }

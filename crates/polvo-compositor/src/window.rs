@@ -4,6 +4,36 @@
 //! o `LocalWindowManager` (ver `compositor.rs`) expõe ao shell via
 //! o trait `polvo_ipc::WindowManager`, convertido para os tipos do
 //! `polvo-ipc`.
+//!
+//! Layout flutuante estilo GNOME: cada janela tem um
+//! `Placement` (flutuante, encaixada em meia tela,
+//! maximizada, tela cheia), pode estar minimizada sem perder
+//! o placement, e guarda a geometria flutuante anterior para
+//! restaurar. A geometria de cada placement é calculada em
+//! `layout.rs`; aqui só vive o estado.
+
+/// Onde a janela está no layout flutuante.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// Flutuante: geometria livre, movível/redimensionável.
+    #[default]
+    Floating,
+    /// Encaixada na metade esquerda da área útil (snap).
+    SnappedLeft,
+    /// Encaixada na metade direita da área útil (snap).
+    SnappedRight,
+    /// Maximizada na área útil (saída menos o painel).
+    Maximized,
+    /// Tela cheia na saída inteira (sem painel).
+    Fullscreen,
+}
+
+impl Placement {
+    /// É um placement fixo (não flutuante)?
+    pub fn is_fixed(self) -> bool {
+        self != Placement::Floating
+    }
+}
 
 /// Uma janela toplevel gerenciada pelo compositor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,15 +46,26 @@ pub struct CompositorWindow {
     pub title: Option<String>,
     /// Workspace onde a janela está.
     pub workspace_id: u64,
-    /// Flutuante (senão, está no tiling).
+    /// Flutuante (`placement == Placement::Floating` — campo
+    /// mantido em sincronia para o `polvo-ipc`/shell).
     pub floating: bool,
+    /// Placement no layout (flutuante/snap/maximizada/tela
+    /// cheia).
+    pub placement: Placement,
+    /// Minimizada (some da tela e do foco; o placement e a
+    /// geometria ficam para restaurar).
+    pub minimized: bool,
+    /// Geometria flutuante guardada ao sair do flutuante
+    /// (snap/maximizar/tela cheia): é para onde o restaurar
+    /// volta. `None` se nunca saiu do flutuante.
+    pub restore_geometry: Option<(i32, i32, i32, i32)>,
     /// É a janela focada?
     pub focused: bool,
     /// Geometria (x, y, largura, altura) em px lógicos, na saída
-    /// do workspace. Fase 12: o layout inicial é tela cheia
-    /// (0, 0, saída) — o tiling de verdade é fase futura; o
-    /// XWayland (`configure_request`/`configure_notify`) e o
-    /// mover/redimensionar atualizam este campo de verdade.
+    /// do workspace. A inicial é flutuante centralizada
+    /// (`layout::initial_geometry`, preenchida pelo
+    /// `Compositor::open_window`); mover/redimensionar, snap,
+    /// maximizar e o XWayland atualizam este campo de verdade.
     pub geometry: (i32, i32, i32, i32),
 }
 
@@ -34,6 +75,14 @@ pub struct WindowManagerState {
     windows: std::collections::BTreeMap<u64, CompositorWindow>,
     next_id: u64,
     focused: Option<u64>,
+    /// Janelas por uso recente (mais recente primeiro) — a
+    /// ordem do Alt+Tab. Atualizada em abrir/focar; fechar
+    /// remove. Minimizada continua na lista (o Alt+Tab a
+    /// restaura, como no GNOME).
+    mru: Vec<u64>,
+    /// Ordem de empilhamento (fundo → topo): abrir ou focar
+    /// uma janela a traz para a frente, como no GNOME.
+    stacking: Vec<u64>,
 }
 
 impl WindowManagerState {
@@ -61,38 +110,94 @@ impl WindowManagerState {
                 app_id,
                 title,
                 workspace_id,
-                floating: false,
+                floating: true,
+                placement: Placement::Floating,
+                minimized: false,
+                restore_geometry: None,
                 focused: true,
                 // Geometria inicial vazia: o `Compositor` a preenche
-                // com o tamanho da saída (ver `open_window`); sem
-                // saída conhecida, fica (0, 0, 0, 0) até o primeiro
-                // `set_geometry` (XWayland/configure).
+                // com a flutuante centralizada (ver `open_window`);
+                // sem saída conhecida, fica (0, 0, 0, 0) até o
+                // primeiro `set_geometry` (XWayland/configure).
                 geometry: (0, 0, 0, 0),
             },
         );
         self.focused = Some(id);
+        self.touch_mru(id);
+        self.raise(id);
         id
     }
 
+    /// Traz a janela para a frente do empilhamento.
+    pub fn raise(&mut self, id: u64) {
+        if self.windows.contains_key(&id) {
+            self.stacking.retain(|w| *w != id);
+            self.stacking.push(id);
+        }
+    }
+
+    /// Posição da janela no empilhamento (0 = fundo). Janela
+    /// desconhecida fica no fundo.
+    pub fn stacking_index(&self, id: u64) -> usize {
+        self.stacking.iter().position(|w| *w == id).unwrap_or(0)
+    }
+
+    /// Marca a janela como a mais recentemente usada.
+    fn touch_mru(&mut self, id: u64) {
+        self.mru.retain(|w| *w != id);
+        self.mru.insert(0, id);
+    }
+
+    /// Janelas por uso recente (mais recente primeiro), só as
+    /// que ainda existem.
+    pub fn mru(&self) -> Vec<u64> {
+        self.mru
+            .iter()
+            .copied()
+            .filter(|id| self.windows.contains_key(id))
+            .collect()
+    }
+
     /// Fecha uma janela. `false` se não existia. Se era a focada,
-    /// o foco passa para a janela de menor id no mesmo workspace
-    /// (ou some, se não houver nenhuma).
+    /// o foco passa para a janela mais recentemente usada do
+    /// mesmo workspace que não esteja minimizada (ou some, se
+    /// não houver nenhuma) — fechar a janela da frente devolve
+    /// o foco a quem estava atrás dela, como no GNOME.
     pub fn close(&mut self, id: u64) -> bool {
         let Some(window) = self.windows.remove(&id) else {
             return false;
         };
+        self.mru.retain(|w| *w != id);
+        self.stacking.retain(|w| *w != id);
         if self.focused == Some(id) {
-            self.focused = self
-                .windows
-                .values()
-                .filter(|w| w.workspace_id == window.workspace_id)
-                .map(|w| w.id)
-                .min();
+            self.focused = self.next_focusable(window.workspace_id, Some(id));
             if let Some(next) = self.focused.and_then(|f| self.windows.get_mut(&f)) {
                 next.focused = true;
             }
         }
         true
+    }
+
+    /// Próxima janela focável de um workspace: a mais
+    /// recentemente usada, sem minimizadas e sem `exclude`.
+    /// Sem histórico (janelas criadas fora do `open`), cai
+    /// para o menor id — determinístico.
+    pub fn next_focusable(&self, workspace_id: u64, exclude: Option<u64>) -> Option<u64> {
+        let usable = |w: &CompositorWindow| {
+            w.workspace_id == workspace_id && !w.minimized && Some(w.id) != exclude
+        };
+        self.mru
+            .iter()
+            .filter_map(|id| self.windows.get(id))
+            .find(|w| usable(w))
+            .map(|w| w.id)
+            .or_else(|| {
+                self.windows
+                    .values()
+                    .filter(|w| usable(w))
+                    .map(|w| w.id)
+                    .min()
+            })
     }
 
     /// Foca uma janela. `false` se não existe (o foco não muda).
@@ -107,6 +212,8 @@ impl WindowManagerState {
             window.focused = true;
         }
         self.focused = Some(id);
+        self.touch_mru(id);
+        self.raise(id);
         true
     }
 
@@ -136,15 +243,83 @@ impl WindowManagerState {
         }
     }
 
-    /// Alterna o modo flutuante de uma janela. `false` se não existe.
+    /// Alterna o modo flutuante de uma janela. `false` se não
+    /// existe. `floating = true` volta ao placement flutuante;
+    /// `false` só marca o campo (o placement fixo concreto é
+    /// definido por `set_placement`).
     pub fn set_floating(&mut self, id: u64, floating: bool) -> bool {
         match self.windows.get_mut(&id) {
             Some(window) => {
                 window.floating = floating;
+                if floating {
+                    window.placement = Placement::Floating;
+                }
                 true
             }
             None => false,
         }
+    }
+
+    /// Define o placement de uma janela, guardando a
+    /// geometria flutuante atual para restaurar quando ela
+    /// sai do flutuante. Voltar ao flutuante NÃO mexe na
+    /// geometria aqui — quem chama aplica a
+    /// `restore_geometry` (ou a geometria do arrasto).
+    /// `false` se não existe.
+    pub fn set_placement(&mut self, id: u64, placement: Placement) -> bool {
+        match self.windows.get_mut(&id) {
+            Some(window) => {
+                if window.placement == Placement::Floating
+                    && placement != Placement::Floating
+                    && window.geometry.2 > 0
+                    && window.geometry.3 > 0
+                {
+                    window.restore_geometry = Some(window.geometry);
+                }
+                window.placement = placement;
+                window.floating = placement == Placement::Floating;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Define a geometria guardada para restaurar (o fim de
+    /// um arrasto com snap guarda a geometria do INÍCIO do
+    /// arrasto, não a posição encostada na borda).
+    pub fn set_restore_geometry(
+        &mut self,
+        id: u64,
+        geometry: Option<(i32, i32, i32, i32)>,
+    ) -> bool {
+        match self.windows.get_mut(&id) {
+            Some(window) => {
+                window.restore_geometry = geometry;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Minimiza ou restaura uma janela. Minimizar a focada
+    /// passa o foco à próxima focável do workspace (mesma
+    /// regra do fechar); restaurar não foca por si só (quem
+    /// chama decide — Alt+Tab foca, clique no dock foca).
+    /// `false` se não existe.
+    pub fn set_minimized(&mut self, id: u64, minimized: bool) -> bool {
+        let Some(window) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        window.minimized = minimized;
+        if minimized && self.focused == Some(id) {
+            window.focused = false;
+            let workspace_id = window.workspace_id;
+            self.focused = self.next_focusable(workspace_id, Some(id));
+            if let Some(next) = self.focused.and_then(|f| self.windows.get_mut(&f)) {
+                next.focused = true;
+            }
+        }
+        true
     }
 
     /// Define a geometria de uma janela (x, y, largura, altura,
@@ -268,5 +443,52 @@ mod tests {
         state.defocus();
         assert_eq!(state.focused(), None);
         assert!(!state.get(a).unwrap().focused);
+    }
+
+    #[test]
+    fn placement_saves_restore_geometry_and_syncs_floating() {
+        let mut state = WindowManagerState::new();
+        let a = state.open(None, None, 1);
+        assert!(state.get(a).unwrap().floating);
+        assert_eq!(state.get(a).unwrap().placement, Placement::Floating);
+        state.set_geometry(a, (100, 100, 800, 600));
+        assert!(state.set_placement(a, Placement::Maximized));
+        assert!(!state.get(a).unwrap().floating);
+        assert_eq!(
+            state.get(a).unwrap().restore_geometry,
+            Some((100, 100, 800, 600))
+        );
+        // Snap a partir de maximizada não sobrescreve o restaurar.
+        state.set_geometry(a, (0, 32, 1920, 1048));
+        assert!(state.set_placement(a, Placement::SnappedLeft));
+        assert_eq!(
+            state.get(a).unwrap().restore_geometry,
+            Some((100, 100, 800, 600))
+        );
+        assert!(state.set_placement(a, Placement::Floating));
+        assert!(state.get(a).unwrap().floating);
+        assert!(!state.set_placement(999, Placement::Maximized));
+    }
+
+    #[test]
+    fn minimize_focused_moves_focus_and_close_uses_mru() {
+        let mut state = WindowManagerState::new();
+        let a = state.open(None, None, 1);
+        let b = state.open(None, None, 1);
+        let c = state.open(None, None, 1);
+        // MRU: c, b, a. Focar `a` põe-na na frente.
+        assert!(state.focus(a));
+        assert_eq!(state.mru(), vec![a, c, b]);
+        // Minimizar a focada: foco vai para a próxima da MRU.
+        assert!(state.set_minimized(a, true));
+        assert_eq!(state.focused().unwrap().id, c);
+        assert!(state.get(a).unwrap().minimized);
+        // Fechar a focada pula a minimizada e usa a MRU.
+        assert!(state.close(c));
+        assert_eq!(state.focused().unwrap().id, b);
+        // Restaurar não rouba o foco por si só.
+        assert!(state.set_minimized(a, false));
+        assert_eq!(state.focused().unwrap().id, b);
+        assert!(!state.set_minimized(999, true));
     }
 }

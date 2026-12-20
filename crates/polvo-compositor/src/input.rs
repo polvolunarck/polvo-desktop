@@ -26,23 +26,13 @@ pub const KEY_RIGHTALT: u32 = 100;
 /// Keycode evdev: Super/Logo direito.
 pub const KEY_RIGHTMETA: u32 = 126;
 
-/// Keycode evdev: Q (atalho de saída Super+Q, Fase 28).
-pub const KEY_Q: u32 = 16;
-/// Keycode evdev: Backspace (atalho de saída
-/// Ctrl+Alt+Backspace, Fase 28).
-pub const KEY_BACKSPACE: u32 = 14;
-
-/// O atalho de saída da sessão (Fase 28): Super+Q ou
-/// Ctrl+Alt+Backspace. Sem isto, uma sessão do compositor
-/// próprio sem cliente focado (ou com a tela errada) não
-/// tinha saída pelo teclado — só SIGTERM de fora ou botão
-/// de energia. A troca de VT (Ctrl+Alt+F1..F12) continua
-/// pendente: exige `switch_session` do libseat/logind e a
-/// sessão libseat hoje é movida para o libinput (não fica
-/// guardada para trocar de VT) — ver ADR 0046.
-pub fn is_exit_shortcut(code: u32, modifiers: Modifiers) -> bool {
-    (code == KEY_Q && modifiers.logo) || (code == KEY_BACKSPACE && modifiers.ctrl && modifiers.alt)
-}
+// Os atalhos (incl. o de saída Super+Q /
+// Ctrl+Alt+Backspace, Fase 28) são configuráveis via
+// `polvo-config` — ver `shortcuts.rs`. A troca de VT
+// (Ctrl+Alt+F1..F12) continua pendente: exige
+// `switch_session` do libseat/logind e a sessão libseat
+// hoje é movida para o libinput (não fica guardada para
+// trocar de VT) — ver ADR 0046.
 
 /// Botões do ponteiro, códigos evdev (`linux/input-event-codes.h`):
 /// `BTN_LEFT = 0x110`, `BTN_RIGHT = 0x111`, `BTN_MIDDLE = 0x112`.
@@ -279,25 +269,6 @@ mod tests {
         assert_eq!(state.pointer(), (799.0, 0.0));
         state.set_bounds((400, 300));
         assert_eq!(state.pointer(), (399.0, 0.0));
-    }
-
-    #[test]
-    fn exit_shortcut_needs_modifiers() {
-        let none = Modifiers::default();
-        assert!(!is_exit_shortcut(KEY_Q, none));
-        assert!(!is_exit_shortcut(KEY_BACKSPACE, none));
-        let logo = Modifiers { logo: true, ..none };
-        assert!(is_exit_shortcut(KEY_Q, logo));
-        assert!(!is_exit_shortcut(KEY_BACKSPACE, logo));
-        let ctrl = Modifiers { ctrl: true, ..none };
-        assert!(!is_exit_shortcut(KEY_BACKSPACE, ctrl));
-        let ctrl_alt = Modifiers {
-            ctrl: true,
-            alt: true,
-            ..none
-        };
-        assert!(is_exit_shortcut(KEY_BACKSPACE, ctrl_alt));
-        assert!(!is_exit_shortcut(KEY_Q, ctrl_alt));
     }
 
     #[test]

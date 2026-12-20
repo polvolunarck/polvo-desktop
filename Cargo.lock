@@ -1565,6 +1565,7 @@ dependencies = [
  "gbm",
  "libc",
  "log",
+ "polvo-config",
  "polvo-core",
  "polvo-ipc",
  "polvo-session",

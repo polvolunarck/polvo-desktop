@@ -217,9 +217,22 @@ impl PointerGrab<ServerState> for X11MoveResizeGrab {
     ) {
         use smithay::backend::input::ButtonState;
         if event.state == ButtonState::Released && event.button == self.start_data.button {
-            // Soltou o botão que iniciou o grab: encerra e
-            // devolve o foco (a geometria final já foi aplicada
-            // no último `motion`).
+            // Soltou o botão que iniciou o grab: num mover,
+            // aplica o snap de borda (mesmo do Wayland) antes
+            // de encerrar e devolver o foco.
+            if self.is_move() {
+                let location = handle.current_location();
+                data.finish_x11_move(
+                    self.x11_window,
+                    (location.x, location.y),
+                    (
+                        self.start_rect.loc.x,
+                        self.start_rect.loc.y,
+                        self.start_rect.size.w,
+                        self.start_rect.size.h,
+                    ),
+                );
+            }
             handle.unset_grab(self, data, event.serial, event.time, true);
             return;
         }

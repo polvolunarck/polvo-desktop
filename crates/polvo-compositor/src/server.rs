@@ -24,10 +24,12 @@
 //!   apresentação compila e linka, mas sem GPU não há
 //!   `DrmCompositor` ativo — os quadros só serão provados no
 //!   alvo (ISO/hardware real).
-//! - O layout das janelas é tela cheia por saída (a geometria
-//!   inicial é a saída inteira); o tiling de verdade é fase
-//!   futura — a geometria existe para o hit-test, o render e o
-//!   XWayland.
+//! - O layout é flutuante estilo GNOME (janela nova
+//!   centralizada na área útil, mover/redimensionar Wayland
+//!   e X11 com grab, snap nas bordas, maximizar/tela
+//!   cheia/minimizar, atalhos configuráveis) — a lógica vive
+//!   em `layout.rs`/`grab.rs`/`shortcuts.rs`/`window_ops.rs`;
+//!   aqui fica só o wiring dos handlers. Tiling não existe.
 //! - A seleção do compositor (o compositor como fonte de
 //!   clipboard) existe SÓ como ponte do X11 (Fase 21, ADR
 //!   0040): quando um cliente X11 define a seleção, o
@@ -112,8 +114,13 @@ use crate::backend::{self, EglBackend};
 use crate::compositor::{Compositor, LocalWindowManager};
 use crate::drm_output::{FrameState, OutputCompositor};
 use crate::frame_stats::{stats_path, FrameStats};
+use crate::grab::edges_from_xdg;
 use crate::input::{CompositorInputEvent, PressState, BTN_LEFT};
+use crate::layout;
+use crate::shortcuts::ShortcutMap;
 use crate::surface::{Layer, SurfaceRole, SurfaceState as ModelSurface};
+use crate::window::Placement;
+use crate::window_ops::AltTabState;
 use crate::x11_grab::X11MoveResizeGrab;
 use crate::xwayland::XWaylandIntegration;
 
@@ -180,7 +187,7 @@ pub struct ServerState {
     /// Handle do display (para `insert_client` e novos globais).
     display_handle: DisplayHandle,
     /// O modelo puro da Fase 10 (compartilhado com o shell).
-    compositor: Rc<RefCell<Compositor>>,
+    pub(crate) compositor: Rc<RefCell<Compositor>>,
     /// Estado do `wl_compositor`.
     compositor_state: CompositorState,
     /// Estado do `xdg_wm_base`.
@@ -190,7 +197,7 @@ pub struct ServerState {
     /// Estado do `wl_seat`.
     seat_state: SeatState<Self>,
     /// O seat ("seat0", com teclado + ponteiro).
-    seat: Seat<Self>,
+    pub(crate) seat: Seat<Self>,
     /// Estado do `wl_shm`.
     shm_state: ShmState,
     /// Estado do `wl_output` / `xdg_output`.
@@ -213,7 +220,7 @@ pub struct ServerState {
     /// ainda não mapeadas — sem janela no modelo até o mapa).
     x11_pending: HashMap<X11Window, X11Surface>,
     /// Janela X11 → janela do modelo, para as mapeadas.
-    x11_windows: HashMap<X11Window, u64>,
+    pub(crate) x11_windows: HashMap<X11Window, u64>,
     /// Janela X11 override-redirect → a sua `wl_surface`
     /// (registrada como Popup em `surface_ids`, NUNCA em
     /// `window_ids` — um popup X11 não é janela focável; ver
@@ -222,9 +229,9 @@ pub struct ServerState {
     /// Saídas Wayland anunciadas, por nome do modelo.
     outputs: HashMap<String, Output>,
     /// `wl_surface` → id no `SurfaceRegistry`.
-    surface_ids: HashMap<wl_surface::WlSurface, u64>,
+    pub(crate) surface_ids: HashMap<wl_surface::WlSurface, u64>,
     /// `wl_surface` → toplevel, para reconfigurar/fechar.
-    toplevels: HashMap<wl_surface::WlSurface, ToplevelSurface>,
+    pub(crate) toplevels: HashMap<wl_surface::WlSurface, ToplevelSurface>,
     /// `wl_surface` → layer surface, para reconfigurar.
     layer_surfaces: HashMap<wl_surface::WlSurface, LayerSurface>,
     /// `wl_surface` → popup, para o grab e o reposicionamento.
@@ -262,7 +269,7 @@ pub struct ServerState {
     /// Um DnD iniciado por cliente está em curso?
     dnd_active: bool,
     /// `wl_surface` → janela do modelo (só toplevels).
-    window_ids: HashMap<wl_surface::WlSurface, u64>,
+    pub(crate) window_ids: HashMap<wl_surface::WlSurface, u64>,
     /// Última superfície viva que recebeu o foco de teclado
     /// para a janela focada do modelo (Fase 19, ADR 0037 —
     /// seat grudento): (id da janela do modelo, `wl_surface`).
@@ -337,6 +344,14 @@ pub struct ServerState {
     cursor_outer: SolidColorBuffer,
     /// Miolo claro do cursor software (ver `cursor_outer`).
     cursor_inner: SolidColorBuffer,
+    /// Atalhos resolvidos da config (`window_ops::set_config`
+    /// troca; o padrão é o conjunto GNOME).
+    pub(crate) shortcuts: ShortcutMap,
+    /// Troca de janela em curso (Alt+Tab com Alt pressionado).
+    pub(crate) alt_tab: Option<AltTabState>,
+    /// Janelas X11 mapeadas → a `X11Surface` (para close/
+    /// maximize/geometria pedidos por atalho ou placement).
+    pub(crate) x11_surfaces: HashMap<X11Window, X11Surface>,
 }
 
 /// Tamanho lógico do cursor software (contorno), em px.
@@ -422,6 +437,9 @@ impl ServerState {
                 CURSOR_INNER_SIZE,
                 [230.0 / 255.0, 237.0 / 255.0, 243.0 / 255.0, 1.0],
             ),
+            shortcuts: ShortcutMap::defaults(),
+            alt_tab: None,
+            x11_surfaces: HashMap::new(),
         }
     }
 
@@ -717,7 +735,7 @@ impl ServerState {
                     .and_then(|name| self.compositor.borrow().outputs().get(name).cloned())
                     .and_then(|o| o.current().map(|m| (m.width, m.height)))
                     .unwrap_or((1920, 1080));
-                layer_position(*anchor, output_size, (record.width, record.height))
+                layout::layer_position(*anchor, output_size, (record.width, record.height))
             }
             SurfaceRole::Popup { parent } => {
                 let parent_pos = self
@@ -798,7 +816,7 @@ impl ServerState {
     /// Marca dano no retângulo atual de uma superfície, na
     /// saída onde ela está (o próximo quadro a redesenha).
     /// Sem saída gráfica, não faz nada.
-    fn damage_surface(&mut self, id: u64) {
+    pub(crate) fn damage_surface(&mut self, id: u64) {
         let Some(record) = self.compositor.borrow().surfaces().get(id).cloned() else {
             return;
         };
@@ -818,7 +836,7 @@ impl ServerState {
 
     /// Marca dano num retângulo de uma saída (px lógicos; o
     /// `OutputCompositor` acumula e o quadro o consome).
-    fn damage_output(&mut self, output: &str, rect: (i32, i32, i32, i32)) {
+    pub(crate) fn damage_output(&mut self, output: &str, rect: (i32, i32, i32, i32)) {
         if let Some(oc) = self.output_compositors.get_mut(output) {
             oc.damage_rect(rect);
         }
@@ -1179,14 +1197,26 @@ impl ServerState {
             .mapped()
             .into_iter()
             .filter(|s| s.output.as_deref() == Some(output_name))
+            // Janela minimizada ou de outro workspace não
+            // desenha (nem recebe clique — o hit-test usa
+            // este plano).
+            .filter(|s| self.surface_visible(s.id))
             .collect();
         // Ordem de empilhamento: Background < Bottom < toplevel
         // < Top < popup < Overlay; dentro da mesma classe, a
-        // ordem de criação (id do registro); toplevels usam o
-        // id da janela (ordem de abertura).
-        let window_id = |s: &ModelSurface| {
-            self.wl_surface_for(s.id)
-                .and_then(|ws| self.window_ids.get(&ws).copied())
+        // ordem de empilhamento do modelo (focar traz para a
+        // frente); subsuperfície fica logo acima do pai.
+        let stacking = |s: &ModelSurface| {
+            let window_id = match &s.role {
+                SurfaceRole::Subsurface { parent } | SurfaceRole::Popup { parent } => self
+                    .wl_surface_for(*parent)
+                    .and_then(|ws| self.window_ids.get(&ws).copied()),
+                _ => self
+                    .wl_surface_for(s.id)
+                    .and_then(|ws| self.window_ids.get(&ws).copied()),
+            };
+            window_id
+                .map(|id| borrowed.windows().stacking_index(id))
                 .unwrap_or(0)
         };
         records.sort_by_key(|s| {
@@ -1210,12 +1240,8 @@ impl ServerState {
                 } => 5,
                 SurfaceRole::Subsurface { .. } => 2,
             };
-            let tiebreak = if matches!(s.role, SurfaceRole::Toplevel) {
-                window_id(s)
-            } else {
-                s.id
-            };
-            (class, tiebreak)
+            let above_parent = matches!(s.role, SurfaceRole::Subsurface { .. }) as usize;
+            (class, stacking(s), above_parent, s.id)
         });
         records
             .into_iter()
@@ -1400,6 +1426,11 @@ impl ServerState {
                 return Some(surface.clone());
             }
         }
+        // Fallback para a próxima janela viva do workspace
+        // (menor id, ADR 0041), sem minimizadas. O foco após
+        // FECHAR é outra regra (MRU, no modelo) — aqui a
+        // janela focada ainda existe, só está sem superfície
+        // viva, e o comportamento provado nos ciclos é este.
         let workspace_id = focused.workspace_id;
         let mut others: Vec<u64> = self
             .compositor
@@ -1407,8 +1438,8 @@ impl ServerState {
             .windows()
             .windows_on(workspace_id)
             .iter()
+            .filter(|w| w.id != focused.id && !w.minimized)
             .map(|w| w.id)
-            .filter(|id| *id != focused.id)
             .collect();
         others.sort_unstable();
         others
@@ -1496,11 +1527,21 @@ impl ServerState {
         let Some(record) = borrowed.surfaces().get(id) else {
             return false;
         };
-        record.mapped
-            && matches!(
+        if !record.mapped
+            || !matches!(
                 record.role,
                 SurfaceRole::Toplevel | SurfaceRole::Popup { .. }
             )
+        {
+            return false;
+        }
+        // Janela minimizada ou de outro workspace não recebe
+        // foco de teclado (popup sem janela dona segue a
+        // regra antiga: mapeado basta).
+        match self.window_ids.get(surface) {
+            Some(window_id) => self.window_visible(*window_id),
+            None => true,
+        }
     }
 
     /// A superfície com foco de teclado agora (via o seat).
@@ -1832,6 +1873,7 @@ impl ServerState {
     /// Só envia movimento se a superfície sob o cursor mudou —
     /// sem spam de `motion` a 60 Hz.
     pub fn sync_focus(&mut self) {
+        self.drain_close_requests();
         self.refresh_keyboard_focus();
         let (x, y) = self.compositor.borrow().input().pointer();
         let current = self.pointer_focus_surface();
@@ -2089,37 +2131,6 @@ impl ServerState {
     }
 }
 
-/// Posição de uma layer surface pela âncora (bits do
-/// `zwlr_layer_surface_v1::anchor`: Top=1, Bottom=2, Left=4,
-/// Right=8) no tamanho da saída e no tamanho da superfície.
-/// Ancorada nos dois lados, gruda na borda; num só, gruda
-/// nele; em nenhum, centraliza.
-fn layer_position(anchor: u32, output_size: (u32, u32), surface_size: (u32, u32)) -> (i32, i32) {
-    const TOP: u32 = 1;
-    const BOTTOM: u32 = 2;
-    const LEFT: u32 = 4;
-    const RIGHT: u32 = 8;
-    let (ow, oh) = (output_size.0 as i32, output_size.1 as i32);
-    let (w, h) = (surface_size.0 as i32, surface_size.1 as i32);
-    // Ancorada à esquerda, gruda na borda esquerda (0); nos
-    // dois lados, também 0 (a superfície tem tamanho fixo).
-    let x = if anchor & LEFT != 0 {
-        0
-    } else if anchor & RIGHT != 0 {
-        ow - w
-    } else {
-        (ow - w) / 2
-    };
-    let y = if anchor & TOP != 0 {
-        0
-    } else if anchor & BOTTOM != 0 {
-        oh - h
-    } else {
-        (oh - h) / 2
-    };
-    (x, y)
-}
-
 impl CompositorHandler for ServerState {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -2217,6 +2228,9 @@ impl CompositorHandler for ServerState {
                 if let Some((width, height)) = Self::attached_buffer_size(surface, &buffer) {
                     let mapped = self.map_registered(id, width, height);
                     if mapped {
+                        // Janela flutuante: a geometria acompanha
+                        // o tamanho real do buffer do cliente.
+                        self.note_toplevel_buffer_size(surface, width, height);
                         // Subsuperfície: a posição é pai +
                         // deslocamento — antes do
                         // `position_surface`, que lê o registro.
@@ -2358,9 +2372,12 @@ impl XdgShellHandler for ServerState {
         self.surface_ids.insert(wl_surface.clone(), id);
         self.window_ids.insert(wl_surface.clone(), window_id);
         self.toplevels.insert(wl_surface, surface.clone());
-        // Configure inicial (tamanho 0,0: o cliente escolhe;
-        // o `commit` com o buffer é o que mapeia de verdade).
-        surface.send_configure();
+        // Configure inicial com o tamanho flutuante sugerido,
+        // os limites da área útil e os estados (Activated) —
+        // o cliente pode escolher menor; o `commit` com o
+        // buffer mapeia e a geometria acompanha o tamanho
+        // real (`note_toplevel_buffer_size`).
+        self.configure_toplevel(window_id);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -2481,6 +2498,47 @@ impl XdgShellHandler for ServerState {
             self.damage_surface(id);
         }
         surface.send_repositioned(token);
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        self.start_wayland_grab(surface, seat, serial, None);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+    ) {
+        match edges_from_xdg(edges) {
+            Some(edges) => self.start_wayland_grab(surface, seat, serial, Some(edges)),
+            None => log::warn!("resize sem bordas; ignorado"),
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_placement_request(surface, Some(Placement::Maximized), None);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_placement_request(surface, Some(Placement::Floating), None);
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        output: Option<wl_output::WlOutput>,
+    ) {
+        self.toplevel_placement_request(surface, Some(Placement::Fullscreen), output);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_placement_request(surface, Some(Placement::Floating), None);
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_placement_request(surface, None, None);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -2840,6 +2898,21 @@ impl XwmHandler for ServerState {
         );
         self.x11_pending.remove(&id);
         self.x11_windows.insert(id, window_id);
+        self.register_mapped_x11(id, window.clone());
+        // A geometria que o X deu é a flutuante da janela
+        // (não a inicial centralizada do modelo).
+        let geometry = window.geometry();
+        if geometry.size.w > 0 && geometry.size.h > 0 {
+            self.compositor.borrow_mut().set_window_geometry(
+                window_id,
+                (
+                    geometry.loc.x,
+                    geometry.loc.y,
+                    geometry.size.w,
+                    geometry.size.h,
+                ),
+            );
+        }
         log::info!(
             "xwayland: janela mapeada: {id:?} classe={} título={:?} -> janela do modelo {window_id}",
             window.class(),
@@ -2868,6 +2941,7 @@ impl XwmHandler for ServerState {
             .set_window_floating(window_id, true);
         self.x11_pending.remove(&id);
         self.x11_windows.insert(id, window_id);
+        self.register_mapped_x11(id, window.clone());
         // Fase 18 (ADR 0035): a superfície pode já existir
         // (associada antes do mapa — a `surface_associated`
         // já a registrou como Popup) ou chegar agora: nos dois
@@ -2912,6 +2986,7 @@ impl XwmHandler for ServerState {
             id = window.window_id()
         );
         self.remove_x11_popup_surface(window.window_id());
+        self.forget_x11(window.window_id());
         if let Some(window_id) = self.x11_windows.remove(&window.window_id()) {
             self.compositor.borrow_mut().close_window(window_id);
             // A janela fechou: nenhuma superfície pode mais
@@ -2929,6 +3004,7 @@ impl XwmHandler for ServerState {
         );
         self.x11_pending.remove(&id);
         self.remove_x11_popup_surface(id);
+        self.forget_x11(id);
         if let Some(window_id) = self.x11_windows.remove(&id) {
             self.compositor.borrow_mut().close_window(window_id);
             self.window_ids.retain(|_, wid| *wid != window_id);
@@ -2975,6 +3051,33 @@ impl XwmHandler for ServerState {
         // chega a confirmação — ex.: após o grab de
         // mover/redimensionar).
         self.set_window_geometry_for_x11(window.window_id(), geometry);
+    }
+
+    fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_placement_request(window, Some(Placement::Maximized));
+    }
+
+    fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_placement_request(window, Some(Placement::Floating));
+    }
+
+    fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_placement_request(window, Some(Placement::Fullscreen));
+    }
+
+    fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_placement_request(window, Some(Placement::Floating));
+    }
+
+    fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_placement_request(window, None);
+    }
+
+    fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(window_id) = self.x11_windows.get(&window.window_id()).copied() {
+            self.restore_window(window_id);
+            self.refresh_keyboard_focus();
+        }
     }
 
     fn resize_request(
@@ -3091,6 +3194,11 @@ smithay::delegate_output!(ServerState);
 smithay::delegate_xwayland_shell!(ServerState);
 smithay::delegate_data_device!(ServerState);
 
+/// Harness de teste compartilhado com os testes de
+/// `window_ops.rs` (mesmo cliente in-process).
+#[cfg(test)]
+pub(crate) use tests::{same_surface, Harness};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3114,17 +3222,17 @@ mod tests {
     /// completa (cliente → servidor → cliente) sem bloquear:
     /// o teste é single-thread e o servidor não tem thread
     /// própria.
-    struct Harness {
-        display: Display<ServerState>,
-        state: ServerState,
-        client: TestClient,
+    pub(crate) struct Harness {
+        pub(crate) display: Display<ServerState>,
+        pub(crate) state: ServerState,
+        pub(crate) client: TestClient,
         /// Clientes extras (ex.: o segundo cliente do teste de
         /// clipboard) — cada um é bombeado por `pump_extra`.
-        extra: Vec<TestClient>,
+        pub(crate) extra: Vec<TestClient>,
     }
 
     impl Harness {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let display = Display::<ServerState>::new().expect("display");
             let mut dh = display.handle();
             let compositor = Rc::new(RefCell::new(Compositor::new()));
@@ -3156,7 +3264,7 @@ mod tests {
 
         /// Insere um cliente extra no display e devolve o seu
         /// índice em `extra` (o teste o usa via `h.extra[i]`).
-        fn add_client(&mut self) -> usize {
+        pub(crate) fn add_client(&mut self) -> usize {
             let (server_stream, client_stream) = UnixStream::pair().expect("socket");
             self.display
                 .handle()
@@ -3172,7 +3280,7 @@ mod tests {
         }
 
         /// Uma volta completa do cliente extra `index`.
-        fn pump_extra(&mut self, index: usize) {
+        pub(crate) fn pump_extra(&mut self, index: usize) {
             let Self {
                 display,
                 state,
@@ -3188,13 +3296,13 @@ mod tests {
             });
         }
 
-        fn pump_n_extra(&mut self, index: usize, n: usize) {
+        pub(crate) fn pump_n_extra(&mut self, index: usize, n: usize) {
             for _ in 0..n {
                 self.pump_extra(index);
             }
         }
 
-        fn pump(&mut self) {
+        pub(crate) fn pump(&mut self) {
             let Self {
                 display,
                 state,
@@ -3209,14 +3317,14 @@ mod tests {
             });
         }
 
-        fn pump_n(&mut self, n: usize) {
+        pub(crate) fn pump_n(&mut self, n: usize) {
             for _ in 0..n {
                 self.pump();
             }
         }
 
         /// Janelas do modelo (cópia dos campos relevantes).
-        fn windows(&self) -> Vec<(u64, Option<String>, Option<String>)> {
+        pub(crate) fn windows(&self) -> Vec<(u64, Option<String>, Option<String>)> {
             let borrowed = self.state.compositor_handle();
             let borrowed = borrowed.borrow();
             borrowed
@@ -3229,7 +3337,7 @@ mod tests {
 
         /// Id de registro da superfície da janela com este
         /// app_id (`None` sem janela/superfície).
-        fn surface_id_for_app(&self, app_id: &str) -> Option<u64> {
+        pub(crate) fn surface_id_for_app(&self, app_id: &str) -> Option<u64> {
             let window_id = self
                 .windows()
                 .into_iter()
@@ -3454,11 +3562,13 @@ mod tests {
             "o plano deveria ter pai + subsuperfície: {} item(ns)",
             plan.len()
         );
-        // O pai é o primeiro (fundo); a subsuperfície fica
-        // acima dele, em pai + (10, 20) = (10, 20).
+        // O pai é o primeiro (fundo), na geometria flutuante
+        // inicial centralizada (360, 207); a subsuperfície
+        // fica acima dele, em pai + (10, 20) = (370, 227).
         let sub_item = &plan[1];
         assert!(
-            (sub_item.location.x - 10.0).abs() < 0.01 && (sub_item.location.y - 20.0).abs() < 0.01,
+            (sub_item.location.x - 370.0).abs() < 0.01
+                && (sub_item.location.y - 227.0).abs() < 0.01,
             "a subsuperfície não está em pai + deslocamento: {:?}",
             sub_item.location
         );
@@ -3477,7 +3587,7 @@ mod tests {
             "papel errado: {:?}",
             record.role
         );
-        assert_eq!((record.x, record.y), (10, 20));
+        assert_eq!((record.x, record.y), (370, 227));
     }
 
     #[test]
@@ -3575,7 +3685,7 @@ mod tests {
     /// pelo id de protocolo: os dois tipos `WlSurface` são
     /// distintos (wayland-server vs wayland-client) e não se
     /// comparam diretamente.
-    fn same_surface(
+    pub(crate) fn same_surface(
         server: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
         client: &wayland_client::protocol::wl_surface::WlSurface,
     ) -> bool {
@@ -3586,7 +3696,7 @@ mod tests {
     /// foca no servidor. Devolve a superfície Wayland (lado do
     /// cliente) e o `xdg_surface` correspondente (o popup
     /// precisa dele como pai).
-    fn focused_toplevel(
+    pub(crate) fn focused_toplevel(
         h: &mut Harness,
         app_id: &str,
     ) -> (
@@ -3670,7 +3780,7 @@ mod tests {
         // manda `motion` quando o foco se mantém); o segundo
         // gera o `motion`. Botão esquerdo; roda para cima
         // (vertical -3).
-        h.state.send_pointer_motion(100.0, 50.0);
+        h.state.send_pointer_motion(460.0, 257.0);
         h.pump_n(3);
         assert!(
             h.client
@@ -3681,7 +3791,7 @@ mod tests {
             "sem enter do ponteiro: {:?}",
             h.client.client().pointer_enters
         );
-        h.state.send_pointer_motion(120.0, 60.0);
+        h.state.send_pointer_motion(480.0, 267.0);
         h.pump_n(3);
         assert!(
             h.client
@@ -3895,12 +4005,13 @@ mod tests {
         second.attach(Some(&buffer), 0, 0);
         second.commit();
         h.pump_n(5);
-        // Ponteiro sobre a primeira (0,0,800x600). O botão do
+        // Ponteiro sobre a primeira (geometria inicial
+        // centralizada, buffer 800x600 em (360,207)). O botão do
         // MEIO (274) NÃO foca — era esse o código que o
         // `apply_input` exigia até à Fase 22 (ADR 0042), e o
         // teste antigo clicava com ele, escondendo o bug.
         h.state
-            .apply_input(CompositorInputEvent::PointerMotion { x: 100.0, y: 100.0 });
+            .apply_input(CompositorInputEvent::PointerMotion { x: 400.0, y: 250.0 });
         h.state.apply_input(CompositorInputEvent::PointerButton {
             button: crate::input::BTN_MIDDLE,
             state: PressState::Pressed,
@@ -4882,9 +4993,11 @@ mod tests {
                 .any(|(_, key, state)| *key == 30 && *state == 1),
             "a tecla não chegou ao popup"
         );
-        // Clique fora do popup (na janela do cliente B, outro
-        // cliente): dispensa o popup.
-        h.state.send_pointer_motion(700.0, 500.0);
+        // Clique fora do popup, numa área só da janela do
+        // cliente B (outro cliente; A foi trazida para a
+        // frente ao focar, então o ponto precisa estar fora
+        // de A): dispensa o popup.
+        h.state.send_pointer_motion(1170.0, 820.0);
         h.state.send_pointer_button(BTN_LEFT, PressState::Pressed);
         h.state.send_pointer_button(BTN_LEFT, PressState::Released);
         h.pump_n(3);
@@ -5675,7 +5788,8 @@ mod tests {
             .client
             .bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()>("zwlr_layer_shell_v1", ());
         let qh = h.client.queue_handle();
-        // Toplevel 800x600 (geometria tela cheia na saída).
+        // Toplevel 800x600 (geometria flutuante inicial
+        // centralizada na área útil: (360, 207)).
         let surface = compositor.create_surface(&qh, ());
         let xdg_surface = xdg.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
@@ -5709,7 +5823,7 @@ mod tests {
         // O toplevel fica abaixo do painel (Top).
         assert!(same_surface(&plan[0].surface, &surface));
         assert!(same_surface(&plan[1].surface, &panel_surface));
-        assert_eq!((plan[0].location.x, plan[0].location.y), (0.0, 0.0));
+        assert_eq!((plan[0].location.x, plan[0].location.y), (360.0, 207.0));
         assert_eq!((plan[1].location.x, plan[1].location.y), (0.0, 0.0));
         // Hit-test: no painel (y < 32), a superfície é o painel;
         // abaixo dele, o toplevel.
@@ -5722,7 +5836,7 @@ mod tests {
         );
         assert!(
             h.state
-                .surface_at(100.0, 100.0)
+                .surface_at(400.0, 250.0)
                 .map(|(s, _)| same_surface(&s, &surface))
                 .unwrap_or(false),
             "hit-test no toplevel falhou"

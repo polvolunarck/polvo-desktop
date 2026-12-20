@@ -57,7 +57,7 @@ use crate::autostart::{self, AutostartChild};
 use crate::backend;
 use crate::compositor::Compositor;
 use crate::event_loop::CompositorLoop;
-use crate::input::{is_exit_shortcut, CompositorInputEvent, PressState};
+use crate::input::CompositorInputEvent;
 use crate::input_loop::{insert_libinput_source, translate_input_event};
 use crate::server::{ServerClientData, ServerState};
 
@@ -99,6 +99,14 @@ impl LocalSession {
         let display_handle = display.handle();
         let compositor = Rc::new(RefCell::new(Compositor::new()));
         let mut state = ServerState::new(&display_handle, Rc::clone(&compositor));
+        // Config do usuário: atalhos + altura do painel (área
+        // útil do layout). TOML inválido não derruba a sessão:
+        // aviso no log e padrões (config quebrada aparece,
+        // não trava o login).
+        match polvo_config::Config::load_or_default() {
+            Ok(config) => state.set_config(&config),
+            Err(e) => log::warn!("config inválida ({e}); usando padrões"),
+        }
         // Saídas do DRM no modelo (a sonda da Fase 10): sem
         // GPU, o modelo fica sem saídas e a sessão roda sem
         // saída gráfica (o loop, o display e o shell rodam
@@ -277,7 +285,6 @@ impl LocalSession {
                                 };
                                 for translated in translate_input_event(event, pointer, output_size)
                                 {
-                                    state.apply_input(translated);
                                     match translated {
                                         CompositorInputEvent::Key {
                                             code,
@@ -289,26 +296,24 @@ impl LocalSession {
                                             log::debug!(
                                                 "libinput: tecla evdev={code} {key_state:?}"
                                             );
-                                            // Fase 28: atalho de saída
-                                            // do compositor — não vai
-                                            // para o cliente focado.
-                                            let modifiers = state
-                                                .compositor_handle()
-                                                .borrow()
-                                                .input()
-                                                .modifiers();
-                                            if key_state == PressState::Pressed
-                                                && is_exit_shortcut(code, modifiers)
-                                            {
+                                            // Atalhos do compositor
+                                            // (configuráveis, incl. o de
+                                            // saída Super+Q /
+                                            // Ctrl+Alt+Backspace) são
+                                            // consumidos aqui e não vão
+                                            // para o cliente focado; o
+                                            // resto é entregue. O
+                                            // `handle_key_event` aplica
+                                            // a tecla ao modelo.
+                                            if state.handle_key_event(code, key_state) {
                                                 log::info!(
-                                                "atalho de saída (evdev={code}); encerrando a sessão"
-                                            );
+                                                    "atalho de saída (evdev={code}); encerrando a sessão"
+                                                );
                                                 exit_signal.stop();
-                                            } else {
-                                                state.send_key(code, key_state);
                                             }
                                         }
                                         CompositorInputEvent::PointerMotion { .. } => {
+                                            state.apply_input(translated);
                                             let (x, y) = state
                                                 .compositor_handle()
                                                 .borrow()
@@ -332,6 +337,7 @@ impl LocalSession {
                                             button,
                                             state: button_state,
                                         } => {
+                                            state.apply_input(translated);
                                             log::debug!(
                                             "libinput: ponteiro botão evdev={button} {button_state:?}"
                                         );
@@ -341,6 +347,7 @@ impl LocalSession {
                                             horizontal,
                                             vertical,
                                         } => {
+                                            state.apply_input(translated);
                                             log::debug!(
                                             "libinput: ponteiro eixo h={horizontal} v={vertical}"
                                         );
@@ -668,8 +675,11 @@ mod tests {
                 .map(|w| w.id)
                 .expect("o shell não viu a janela")
         };
-        // A ação do shell reflete no modelo: fechar a janela
-        // tira-a do modelo e, no próximo tick, do shell.
+        // A ação do shell pede o fecho ao cliente
+        // (`xdg_toplevel.close` no tick); a janela só sai do
+        // modelo quando o cliente a destrói em resposta —
+        // fechar o modelo por conta própria deixaria o
+        // cliente órfão.
         session
             .state_mut()
             .shell
@@ -677,6 +687,19 @@ mod tests {
             .expect("shell anexado")
             .close_window(window_id)
             .unwrap();
+        for _ in 0..5 {
+            client.exchange(&mut || {
+                session.dispatch(Duration::from_millis(20)).unwrap();
+            });
+        }
+        assert_eq!(
+            client.client().toplevel_closes,
+            1,
+            "o pedido de fecho não chegou ao cliente"
+        );
+        toplevel.destroy();
+        xdg_surface.destroy();
+        surface.destroy();
         for _ in 0..5 {
             client.exchange(&mut || {
                 session.dispatch(Duration::from_millis(20)).unwrap();
