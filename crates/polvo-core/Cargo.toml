@@ -1,0 +1,15 @@
+[package]
+name = "polvo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Núcleo do Polvo Desktop: erro, resultado, log e versão"
+
+[dependencies]
+thiserror = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+# Só porque o enum Error converte esses erros. Nada de parse aqui.
+serde_json = { workspace = true }
+toml = { workspace = true }

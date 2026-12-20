@@ -1,0 +1,15 @@
+[package]
+name = "polvo-renderer-gles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Backend OpenGL ES 2.0 do Polvo Desktop (EGL + GLES2, sem recursos GL3)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+polvo-renderer = { path = "../polvo-renderer" }
+polvo-text = { path = "../polvo-text" }
+glow = { workspace = true }
+khronos-egl = { workspace = true }
+log = { workspace = true }

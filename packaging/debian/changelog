@@ -1,0 +1,11 @@
+polvo-desktop (0.1.0-1) unstable; urgency=medium
+
+  * Primeira versão empacotada (Fase 9): binários polvo-shell,
+    polvo-settings e polvo-runner, sessão Wayland "Polvo Desktop"
+    (Niri + config do Polvo) e exemplo de configuração.
+  * Dependências runtime verificadas nome a nome no índice do
+    Debian 13 (trixie); niri é Recommends (só no Dux Labs).
+  * O shell é lançado pela sessão via spawn do Niri, não por
+    systemd (a unidade em packaging/systemd é só referência).
+
+ -- Polvo Desktop contributors  Tue, 08 Dec 2026 20:00:00 -0300

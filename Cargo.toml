@@ -1,0 +1,122 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/polvo-core",
+    "crates/polvo-renderer",
+    "crates/polvo-renderer-gles",
+    "crates/polvo-renderer-software",
+    "crates/polvo-text",
+    "crates/polvo-wayland",
+    "crates/polvo-ipc",
+    "crates/polvo-config",
+    "crates/polvo-apps",
+    "crates/polvo-shell",
+    "crates/polvo-session",
+    "crates/polvo-system",
+    "crates/polvo-compositor",
+    "apps/polvo-settings",
+    "apps/polvo-runner",
+]
+# Fase 10: o compositor proprio (Smithay) entra no workspace como
+# `crates/polvo-compositor`. Ele NAO substitui o Niri: a 1a geracao
+# (shell sobre Niri) continua sendo o caminho funcional e padrao.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+authors = ["Polvo Desktop contributors"]
+homepage = "https://github.com/polvolunarck/polvo-desktop"
+repository = "https://github.com/polvolunarck/polvo-desktop"
+
+# Dependencias da Fase 1 (fundacao) apenas. Cada uma tem justificativa
+# em docs/decisions/0002-dependencies-fase1.md. Dependencias de
+# Wayland/Smithay/GLES/D-Bus entram nas fases 2, 3 e 5, quando forem
+# usadas de verdade - nao antes.
+[workspace.dependencies]
+thiserror = "2.0"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+# Fase 2 (ver docs/decisions/0005-wayland-client-fase2.md): cliente
+# Wayland direto, sem smithay-client-toolkit nesta fase.
+wayland-client = "0.31"
+# Fixado com `=` e declarado no workspace para travar a versão
+# TRANSITIVA exigida pelo wlr (0.32.13 exigiria Rust 1.86, acima do
+# 1.85.1 do Debian 13). O uso direto (xdg-shell) chega na Fase 4.
+wayland-protocols = { version = "=0.32.9", default-features = false, features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+# Fase 3 (ver docs/decisions/0006-texto-cosmic-text.md e
+# 0007-gles-bindings.md). Texto: cosmic-text 0.14.2 é a versão mais
+# nova com rust-version 1.75 (0.15+ exige 1.80; 0.18+ exige 1.89,
+# acima do Rust 1.85.1 do Debian 13). Sem "fontconfig" (padrão):
+# o fontdb escaneia os diretórios de fontes direto, sem linkar
+# libfontconfig; "swash" fica, para rasterizar glifos.
+cosmic-text = { version = "=0.14.2", default-features = false, features = ["std", "swash"] }
+# GLES2: glow 0.16.0 (sem dependências em Linux, só `log` opcional)
+# + khronos-egl 6.0.0 com feature "dynamic": libEGL é carregada por
+# dlopen em runtime — sem ela, o backend falha limpo e o software
+# assume; nada aqui linka libEGL em tempo de build.
+glow = "0.16"
+khronos-egl = { version = "6.0", features = ["dynamic"] }
+# Fase 4 (ver docs/decisions/0008-shell-fase4.md): decodificação de
+# ícones PNG (puro Rust; 0.17 exige Rust 1.70, cabe no MSRV 1.75 e
+# no 1.85.1 do Debian 13). SVG não é decodificado nesta fase.
+png = "0.17"
+# Fase 5 (ver docs/decisions/0009-dbus-zbus-fase5.md e
+# 0010-xkb-svg-pipewire-fase5.md).
+# D-Bus: zbus 4.4.0 é a última linha 4.x (MSRV 1.75, MIT, puro Rust,
+# sem libdbus); pin com `=` porque 5.x/6.x exigem Rust 1.85+/1.89 e
+# subiriam o MSRV do workspace. API blocking para o loop do shell.
+zbus = "=4.4.0"
+# Teclado: xkbcommon 0.9 (bindings do libxkbcommon 1.6.0 do sistema,
+# já instalado como dev lib na Fase 2) — tradução real de keysym
+# com o layout do compositor (ABNT2, dead keys).
+xkbcommon = "0.9"
+# Ícones SVG: resvg 0.45.1 (rust-version 1.67.1, Apache-2.0 OR MIT,
+# puro Rust sobre usvg + tiny-skia; pin com `=` para travar a linha
+# 0.45, cuja MSRV cabe no workspace). Sem librsvg (pilha GNOME).
+resvg = "=0.45.1"
+# Áudio: pipewire 0.8.0 (rust-version 1.65, MIT; bindings do
+# libpipewire-0.3, cuja dev lib já estava instalada na Fase 2).
+pipewire = "0.8"
+# O `spa` (libspa 0.8, pacote `libspa`) é o crate de pods do
+# PipeWire, reexportado pelo pipewire mas usado direto aqui.
+spa = { version = "0.8", package = "libspa" }
+# Loop por poll de fds (Fase 5): libc só para poll(2)/pipe(2).
+libc = "0.2"
+# Fase 10 (ver docs/decisions/0017-smithay-versao.md): Smithay 0.7.0
+# é a release mais nova no crates.io; edition 2021 e rust-version
+# 1.80.1 cabem no Rust 1.85.1 do Debian 13 (o `master` do Smithay
+# subiu o MSRV para 1.87 — por isso o pin é por versão, não por git).
+# Features mínimas para a base DRM/KMS + libinput + GBM/EGL; sem
+# winit/x11/vulkan/pixman/multi/glow nesta fase. Fase 11 (ver
+# docs/decisions/0021-xwayland-fase11.md): `xwayland` entra para o
+# `XWayland::spawn` + `XwmHandler` (o spawn exige o display
+# servidor, que a Fase 11 cria).
+smithay = { version = "=0.7.0", default-features = false, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_udev", "backend_session_libseat", "backend_egl", "renderer_gl", "wayland_frontend", "desktop", "xwayland"] }
+# DRM/KMS direto (sonda de outputs da Fase 10) e GBM (alocação de
+# buffers): usados só pelo `polvo-compositor`, via Smithay também.
+drm = "0.14"
+gbm = "0.18"
+# Fase 11 (ver docs/decisions/0020-loop-display-fase11.md): o loop
+# de eventos usa o calloop direto (o mesmo do Smithay, 0.14.4 —
+# pin com `=` porque a 0.14.5 exige Rust 1.86 > 1.85.1 do Debian
+# 13; mesmo motivo do pin no `Cargo.lock`, ver STATUS.md). A
+# feature `signals` é do próprio calloop (sinais SIGINT/SIGTERM
+# no loop); o Smithay não a habilita para nós.
+calloop = { version = "=0.14.4", features = ["signals"] }
+# Formatos DRM (fourcc) para o `DrmCompositor` da Fase 11.
+drm-fourcc = "2.2"
+
+[profile.dev]
+debug = true
+
+[profile.release]
+opt-level = 2
+debug = false
+# LTO e codegen-units=1 ficam para a Fase 8 (otimizacao), depois de medir.
+# Nao otimizar sem medir.

@@ -1,0 +1,19 @@
+[package]
+name = "polvo-system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Integração do Polvo Desktop com serviços Linux (Fase 5: D-Bus, NM, BlueZ, PipeWire, UPower, Polkit)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+# Fase 5 (ver docs/decisions/0009-dbus-zbus-fase5.md e
+# 0010-xkb-svg-pipewire-fase5.md): zbus para D-Bus (NM, BlueZ,
+# UPower, Polkit), pipewire para áudio (volume/mudo do sink) e
+# libc só para pipe2/read/write/close do self-pipe do watcher.
+zbus = { workspace = true }
+pipewire = { workspace = true }
+spa = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }

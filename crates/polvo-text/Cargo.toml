@@ -1,0 +1,11 @@
+[package]
+name = "polvo-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Motor de texto do Polvo Desktop: medida, shaping e rasterização de glifos (cosmic-text)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+cosmic-text = { workspace = true }

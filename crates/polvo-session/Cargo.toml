@@ -1,0 +1,13 @@
+[package]
+name = "polvo-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Gerenciamento de sessão do Polvo Desktop (detecção; integração na Fase 6)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+# Fase 6 (ver docs/decisions/0012-lock-sessao-fase6.md): zbus para o
+# logind (bloqueio/desbloqueio/encerramento da sessão via D-Bus).
+zbus = { workspace = true }

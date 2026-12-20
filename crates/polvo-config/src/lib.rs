@@ -1,0 +1,257 @@
+//! Configuração do Polvo Desktop, em TOML.
+//!
+//! Arquivo do usuário: `~/.config/polvo/config.toml` (caminho resolvido
+//! na Fase 4; aqui só existe parse + padrões). Campos desconhecidos são
+//! ignorados de propósito (compatibilidade com versões futuras).
+
+use polvo_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Configuração completa do shell. Só entram aqui opções que o shell
+/// realmente lê; opção sem leitor não entra (regra do projeto).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// "dark" ou "light".
+    pub theme: String,
+    /// Animações do shell ligadas.
+    pub animations: bool,
+    /// Posição do dock: "bottom" (única suportada na v1).
+    pub dock_position: String,
+    /// Altura do painel superior, em px lógicos.
+    pub panel_height: u32,
+    /// Favoritos do dock: ids de arquivos `.desktop` (ex.:
+    /// "org.gnome.Epiphany", "foot"). Ids desconhecidos no catálogo
+    /// são ignorados pelo dock, nunca erro.
+    pub favorites: Vec<String>,
+    /// Mostra os segundos no relógio do painel (Fase 6).
+    pub show_seconds: bool,
+    /// Altura do dock, em px lógicos (Fase 6; 32–128).
+    pub dock_size: u32,
+    /// Cor de destaque: "teal" (padrão), "purple", "orange" ou
+    /// "blue" (Fase 6; o shell lê via `Theme::from_config`).
+    pub accent: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            animations: true,
+            dock_position: "bottom".to_string(),
+            panel_height: 32,
+            favorites: Vec::new(),
+            show_seconds: false,
+            dock_size: 64,
+            accent: "teal".to_string(),
+        }
+    }
+}
+
+/// Caminho do arquivo de configuração do usuário:
+/// `$XDG_CONFIG_HOME/polvo/config.toml`, ou
+/// `~/.config/polvo/config.toml` quando `XDG_CONFIG_HOME` não está
+/// definido. Sem `HOME`, retorna `None`.
+pub fn config_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("polvo").join("config.toml"))
+}
+
+impl std::str::FromStr for Config {
+    type Err = Error;
+
+    /// Parse de um texto TOML. TOML inválido é erro, nunca padrão
+    /// silencioso: configuração quebrada tem que aparecer no log.
+    fn from_str(text: &str) -> std::result::Result<Self, Error> {
+        toml::from_str(text).map_err(Error::from)
+    }
+}
+
+impl Config {
+    /// Lê de um arquivo. Arquivo ausente NÃO é erro aqui: quem chama
+    /// decide entre usar o padrão ou avisar (o shell usa o padrão).
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        text.parse()
+    }
+
+    /// Carrega do caminho padrão do usuário (`config_path()`), ou o
+    /// padrão quando o arquivo não existe. TOML inválido é erro.
+    pub fn load_or_default() -> Result<Self> {
+        match config_path() {
+            Some(path) if path.exists() => Self::from_file(&path),
+            _ => Ok(Self::default()),
+        }
+    }
+
+    /// Salva no caminho dado, criando os diretórios pais. Escreve
+    /// via arquivo temporário + rename (não deixa TOML pela metade).
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string(self)
+            .map_err(|e| Error::Config(format!("não serializou config: {e}")))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Salva no caminho padrão do usuário. Sem `HOME`, erro.
+    pub fn save(&self) -> Result<()> {
+        let path = config_path().ok_or_else(|| {
+            Error::Config("sem HOME/XDG_CONFIG_HOME para salvar config".to_string())
+        })?;
+        self.save_to(&path)
+    }
+
+    /// Validação mínima. Tema e posição desconhecidos são erro.
+    pub fn validate(&self) -> Result<()> {
+        if self.theme != "dark" && self.theme != "light" {
+            return Err(Error::Config(format!("theme inválido: {}", self.theme)));
+        }
+        if self.dock_position != "bottom" {
+            return Err(Error::Config(format!(
+                "dock_position inválido: {}",
+                self.dock_position
+            )));
+        }
+        if self.panel_height == 0 || self.panel_height > 128 {
+            return Err(Error::Config(format!(
+                "panel_height fora do intervalo: {}",
+                self.panel_height
+            )));
+        }
+        if self.dock_size < 32 || self.dock_size > 128 {
+            return Err(Error::Config(format!(
+                "dock_size fora do intervalo (32–128): {}",
+                self.dock_size
+            )));
+        }
+        if !matches!(self.accent.as_str(), "teal" | "purple" | "orange" | "blue") {
+            return Err(Error::Config(format!("accent inválido: {}", self.accent)));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    // Testes com env precisam de lock (variáveis são globais).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn defaults_are_valid() {
+        Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn parses_partial_toml_with_defaults() {
+        let cfg = Config::from_str("theme = \"light\"\n").unwrap();
+        assert_eq!(cfg.theme, "light");
+        assert!(cfg.animations); // padrão preservado
+        assert_eq!(cfg.panel_height, 32);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn invalid_toml_is_an_error() {
+        assert!(Config::from_str("theme = [").is_err());
+    }
+
+    #[test]
+    fn invalid_theme_is_an_error() {
+        let cfg = Config {
+            theme: "rosa".to_string(),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn missing_file_is_an_io_error() {
+        let p = Path::new("/definitivamente/inexistente/polvo-config.toml");
+        assert!(matches!(Config::from_file(p), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn favorites_roundtrip_via_file() {
+        let dir = std::env::temp_dir().join(format!("polvo-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let cfg = Config {
+            favorites: vec!["foot".to_string(), "org.gnome.Epiphany".to_string()],
+            ..Default::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let back = Config::from_file(&path).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(back.favorites.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_path_uses_xdg_config_home() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/xdg-test-polvo");
+        let p = config_path().unwrap();
+        assert_eq!(p, Path::new("/tmp/xdg-test-polvo/polvo/config.toml"));
+        std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    #[test]
+    fn favorites_default_is_empty() {
+        assert!(Config::default().favorites.is_empty());
+        let cfg = Config::from_str("theme = \"dark\"\n").unwrap();
+        assert!(cfg.favorites.is_empty());
+    }
+
+    #[test]
+    fn new_fields_have_defaults_and_validate() {
+        let cfg = Config::from_str("").unwrap();
+        assert!(!cfg.show_seconds);
+        assert_eq!(cfg.dock_size, 64);
+        assert_eq!(cfg.accent, "teal");
+        cfg.validate().unwrap();
+        let cfg =
+            Config::from_str("show_seconds = true\ndock_size = 48\naccent = \"purple\"\n").unwrap();
+        assert!(cfg.show_seconds);
+        assert_eq!(cfg.dock_size, 48);
+        assert_eq!(cfg.accent, "purple");
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn invalid_dock_size_and_accent_are_errors() {
+        let cfg = Config {
+            dock_size: 16,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        let cfg = Config {
+            dock_size: 200,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        let cfg = Config {
+            accent: "rosa".to_string(),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+}

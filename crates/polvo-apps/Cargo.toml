@@ -1,0 +1,16 @@
+[package]
+name = "polvo-apps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Catálogo de aplicativos do Polvo Desktop: .desktop real, ícones, busca e lançamento (Fase 4)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+polvo-renderer = { path = "../polvo-renderer" }
+png = { workspace = true }
+# Fase 5 (ver docs/decisions/0010-xkb-svg-pipewire-fase5.md):
+# decodificação de ícones SVG (resvg, puro Rust).
+resvg = { workspace = true }
+log = { workspace = true }

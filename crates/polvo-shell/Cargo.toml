@@ -1,0 +1,29 @@
+[package]
+name = "polvo-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shell do Polvo Desktop: painel, dock, overview, grade de apps e busca global (Fase 4)"
+
+[[bin]]
+name = "polvo-shell"
+path = "src/main.rs"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+polvo-config = { path = "../polvo-config" }
+polvo-apps = { path = "../polvo-apps" }
+polvo-renderer = { path = "../polvo-renderer" }
+polvo-renderer-gles = { path = "../polvo-renderer-gles" }
+polvo-renderer-software = { path = "../polvo-renderer-software" }
+polvo-session = { path = "../polvo-session" }
+polvo-system = { path = "../polvo-system" }
+polvo-wayland = { path = "../polvo-wayland" }
+polvo-ipc = { path = "../polvo-ipc" }
+# Fase 5 (ver docs/decisions/0010-xkb-svg-pipewire-fase5.md):
+# xkbcommon para tradução real de teclas (ABNT2, dead keys) e
+# libc só para poll(2)/pipe(2) no loop principal.
+xkbcommon = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }

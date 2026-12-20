@@ -1,0 +1,36 @@
+#!/bin/sh
+# polvo-compositor-session — lançador da sessão Wayland
+# "Polvo Desktop (compositor próprio)".
+#
+# Chamado pelo gerenciador de login (LightDM, GDM, ...) através de
+# /usr/share/wayland-sessions/polvo-compositor.desktop. Inicia o
+# compositor próprio do Polvo Desktop em modo de sessão local
+# (`--local-session`). Fase 28: o próprio compositor exporta
+# WAYLAND_DISPLAY, lança o autostart (polvo-shell + foot) e
+# encerra com erro se nenhuma saída gráfica estiver ativa —
+# este lançador continua só fazendo exec do compositor.
+#
+# EXPERIMENTAL (Fase 12): é preparação — a sessão aparece no
+# seletor de sessão do login, mas NÃO é o padrão (o padrão
+# continua "Polvo Desktop", o Niri com o shell próprio) e não
+# remove nenhuma sessão existente (Polvo Desktop, Niri, GNOME).
+# A ativação no alvo (ISO/hardware real) é decisão futura: sem
+# GPU provada, o compositor próprio ainda não apresentou nenhum
+# quadro real (ver docs/decisions/0023-sessao-xwayland-lightdm-fase12.md
+# e docs/STATUS.md, seção Fase 12).
+#
+# `exec`: o processo da sessão passa a ser o compositor; o
+# gerenciador de login acompanha o fim da sessão pelo fim deste
+# processo.
+
+set -e
+
+BIN="/usr/bin/polvo-compositor"
+
+if [ ! -x "$BIN" ]; then
+    echo "polvo-compositor-session: binário do compositor próprio não encontrado: $BIN" >&2
+    exit 1
+fi
+
+# `exec`: o processo da sessão passa a ser o compositor.
+exec "$BIN" --local-session

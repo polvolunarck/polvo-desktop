@@ -1,0 +1,10 @@
+[package]
+name = "polvo-renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Renderizador do Polvo Desktop: cena, tipos e trait Renderer (sem backend)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }

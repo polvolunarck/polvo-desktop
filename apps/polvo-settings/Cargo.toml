@@ -1,0 +1,17 @@
+[package]
+name = "polvo-settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Aplicativo de configurações do Polvo Desktop (Fase 6)"
+
+[dependencies]
+polvo-core = { path = "../../crates/polvo-core" }
+polvo-config = { path = "../../crates/polvo-config" }
+# Fase 6: catálogo (favoritos), serviços do sistema (toggles) e
+# sessão (bloqueio) + IPC do Niri (logout). Sem dependência nova.
+polvo-apps = { path = "../../crates/polvo-apps" }
+polvo-system = { path = "../../crates/polvo-system" }
+polvo-session = { path = "../../crates/polvo-session" }
+polvo-ipc = { path = "../../crates/polvo-ipc" }

@@ -1,0 +1,20 @@
+[package]
+name = "polvo-wayland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cliente Wayland do Polvo Desktop (Fase 2: conexão, saídas, layer-shell, entrada)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+# Feature "system" (Fase 4, ADR 0008): expõe Backend::display_ptr e
+# ObjectId::as_ptr para o EGL (GlesRenderer::new_from_wayland).
+wayland-client = { workspace = true, features = ["system"] }
+wayland-protocols = { workspace = true }
+wayland-protocols-wlr = { workspace = true }
+
+[dev-dependencies]
+# Fase 20: o teste do fd do pool shm lê o fd recebido no
+# socket com `recvmsg` (SCM_RIGHTS) — sem depender do servidor.
+libc = { workspace = true }

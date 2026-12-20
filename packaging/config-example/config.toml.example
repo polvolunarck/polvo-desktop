@@ -1,0 +1,38 @@
+# Exemplo de configuração do Polvo Desktop.
+#
+# Copie para ~/.config/polvo/config.toml e ajuste. O arquivo do
+# usuário é lido de $XDG_CONFIG_HOME/polvo/config.toml (ou
+# ~/.config/polvo/config.toml); arquivo ausente = padrões abaixo.
+# Campos desconhecidos são ignorados (compatibilidade futura).
+# TOML inválido: o shell registra um aviso e usa os padrões;
+# o `polvo-settings` devolve erro (ver polvo-config).
+#
+# Este arquivo é um EXEMPLO instalado em
+# /usr/share/polvo-desktop/config.toml.example. Ele NUNCA é copiado
+# para a casa do usuário e NUNCA é apagado na desinstalação: a
+# config do usuário (~/.config/polvo/config.toml) é dele e fica.
+
+# Tema: "dark" (padrão) ou "light".
+theme = "dark"
+
+# Animações do shell ligadas.
+animations = true
+
+# Posição do dock: "bottom" (única suportada na v1).
+dock_position = "bottom"
+
+# Altura do painel superior, em px lógicos.
+panel_height = 32
+
+# Altura do dock, em px lógicos (32–128).
+dock_size = 64
+
+# Mostra os segundos no relógio do painel.
+show_seconds = false
+
+# Cor de destaque: "teal" (padrão), "purple", "orange" ou "blue".
+accent = "teal"
+
+# Favoritos do dock: ids de arquivos .desktop (ex.: "foot",
+# "org.gnome.Epiphany"). Ids desconhecidos são ignorados, nunca erro.
+favorites = []

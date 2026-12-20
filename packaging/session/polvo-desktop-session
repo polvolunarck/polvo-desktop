@@ -1,0 +1,37 @@
+#!/bin/sh
+# polvo-desktop-session — lançador da sessão Wayland "Polvo Desktop".
+#
+# Chamado pelo gerenciador de login (LightDM, GDM, ...) através de
+# /usr/share/wayland-sessions/polvo.desktop. Inicia o Niri como
+# compositor com a configuração do Polvo Desktop
+# (/usr/share/polvo-desktop/niri-polvo.kdl) e nada mais que o
+# necessário: o shell (painel + dock + grade) é lançado pelo próprio
+# Niri via `spawn-at-startup "polvo-shell"` daquela config.
+#
+# Não substitui nenhum desktop existente: o usuário escolhe
+# "Polvo Desktop" na tela de login e pode voltar ao Niri (ou a
+# outro desktop) escolhendo a outra sessão. Ver
+# docs/decisions/0016-empacotamento-fase9.md.
+#
+# Flags do Niri (conferidas na documentação oficial, wiki do Niri,
+# "Configuration: Introduction"):
+#   --config <caminho>  carrega a config daquele caminho em vez da
+#                         padrão (~/.config/niri/config.kdl).
+#   --session           inicia como sessão: importa o ambiente para
+#                         o systemd e o D-Bus (modo documentado para
+#                         lançamento por gerenciador de login).
+# Se o `--session` causar problema num sistema sem systemd, basta
+# removê-lo — o `--config` sozinho continua valendo.
+
+set -e
+
+CONFIG="/usr/share/polvo-desktop/niri-polvo.kdl"
+
+if [ ! -f "$CONFIG" ]; then
+    echo "polvo-desktop-session: config do Polvo Desktop não encontrada: $CONFIG" >&2
+    exit 1
+fi
+
+# `exec`: o processo da sessão passa a ser o Niri; o gerenciador de
+# login acompanha o fim da sessão pelo fim deste processo.
+exec niri --session --config "$CONFIG"

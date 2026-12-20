@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Polvo Desktop
+Comment=Ambiente gráfico Polvo Desktop (Niri + shell próprio)
+Exec=/usr/bin/polvo-desktop-session
+TryExec=/usr/bin/polvo-desktop-session
+Type=Application
+DesktopNames=Polvo
+X-LightDM-DesktopName=Polvo

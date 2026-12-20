@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Polvo Desktop (compositor próprio)
+Comment=Polvo Desktop com o compositor próprio (experimental, Fase 12)
+Exec=/usr/bin/polvo-compositor-session
+TryExec=/usr/bin/polvo-compositor-session
+Type=Application
+DesktopNames=PolvoCompositor
+X-LightDM-DesktopName=PolvoCompositor

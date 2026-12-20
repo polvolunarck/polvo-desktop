@@ -1,0 +1,11 @@
+[toolchain]
+# Recomendado: rustup stable (em 2026-11 era 1.99.x). Minimo aceito para
+# a Fase 1: 1.75 (o que o apt do Ubuntu 24.04 e o Debian 13 trixie
+# oferecem: trixie = 1.85.1, Ubuntu 24.04 = 1.75.0 - ver
+# docs/architecture/initial-audit.md). Edition 2021 de proposito:
+# edition 2024 exige Rust >= 1.85 e quebraria o build com o apt do
+# Ubuntu 24.04. Se uma dependencia futura exigir MSRV maior, isso sera
+# registrado em docs/decisions/ e o rust-version do workspace subira
+# junto, nunca silenciosamente.
+channel = "stable"
+components = ["rustfmt", "clippy"]

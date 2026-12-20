@@ -1,0 +1,13 @@
+[package]
+name = "polvo-renderer-software"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Backend de renderização por software do Polvo Desktop (framebuffer em RAM)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+polvo-renderer = { path = "../polvo-renderer" }
+polvo-text = { path = "../polvo-text" }
+log = { workspace = true }

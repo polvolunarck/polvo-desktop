@@ -1,0 +1,15 @@
+# debian/install — usado pelo dh_install quando o build for feito com
+# debhelper (ver debian/rules). A montagem da Fase 9 por dpkg-deb usa
+# esta mesma lista como referência (o script de staging copia os
+# mesmos destinos). Modos: binários e lançador 755 (o rules dá o
+# chmod explícito); resto 644.
+target/release/polvo-shell usr/bin
+target/release/polvo-settings usr/bin
+target/release/polvo-runner usr/bin
+target/release/polvo-compositor usr/bin
+packaging/session/polvo-desktop-session usr/bin
+packaging/session/polvo-compositor-session usr/bin
+packaging/session/niri-polvo.kdl usr/share/polvo-desktop
+packaging/session/polvo.desktop usr/share/wayland-sessions
+packaging/session/polvo-compositor.desktop usr/share/wayland-sessions
+packaging/config-example/config.toml.example usr/share/polvo-desktop

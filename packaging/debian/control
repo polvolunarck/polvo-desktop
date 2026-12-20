@@ -1,0 +1,75 @@
+Source: polvo-desktop
+Section: x11
+Priority: optional
+Maintainer: Polvo Desktop contributors
+Build-Depends: debhelper-compat (= 13), cargo, rustc, libwayland-dev, libegl-dev, libgles-dev, libdrm-dev, libinput-dev, libseat-dev, wayland-protocols, libxkbcommon-dev, libpipewire-0.3-dev, libnm-dev, pkg-config
+Standards-Version: 4.6.2
+Homepage: https://github.com/polvolunarck/polvo-desktop
+Rules-Requires-Root: no
+
+Package: polvo-desktop
+Architecture: amd64
+# Depends: só o que os binários linkam de verdade (ldd, Fase 9) + a
+# fonte sem a qual o shell não renderiza texto. Verificado nome a
+# nome no índice do Debian 13 (trixie) em packages.debian.org em
+# 2026-12-08 — ver docs/decisions/0016-empacotamento-fase9.md.
+#   libc6, libgcc-s1: os três binários linkam libc/libgcc_s.
+#   libwayland-client0: polvo-shell (cliente Wayland).
+#   libpipewire-0.3-0t64: polvo-shell + polvo-settings (áudio).
+#     ATENÇÃO ao sufixo t64: `libpipewire-0.3-0` NÃO existe no
+#     trixie (renomeado na transição time_t de 64 bits).
+#   libxkbcommon0: polvo-shell (teclado ABNT2 via xkbcommon).
+#   libgbm1, libseat1, libudev1, libinput10, libwayland-server0:
+#     o binário polvo-compositor (Fase 12, `readelf -d` em
+#     2026-12-09): GBM/DRM (libgbm), sessão logind/seat
+#     (libseat), enumeração de dispositivos (libudev),
+#     entrada (libinput) e o display servidor Wayland
+#     (libwayland-server — o shell só linka o cliente).
+#     libdrm2 NÃO entra direto: é dependência do libgbm1.
+#   fonts-cantarell: o motor de texto usa Family::SansSerif; sem
+#     nenhuma fonte no sistema o shell falha limpo. A fonte já vem
+#     na imagem do Polvo OS — sem peso novo lá.
+# NÃO estão aqui (de propósito): libegl1/libgles2 (dlopen em
+# runtime; o software assume sem elas), libdrm2/libdbus-1-3
+# (nada linka: EGL é dlopen, D-Bus é zbus puro Rust) e niri
+# (não existe no trixie — ver Recommends).
+Depends: libc6, libgcc-s1, libwayland-client0, libpipewire-0.3-0t64, libxkbcommon0, libgbm1, libseat1, libudev1, libinput10, libwayland-server0, fonts-cantarell
+# Recommends: o pacote instala e os binários rodam sem eles, mas a
+# sessão só é útil com eles.
+#   niri: o compositor da sessão. NÃO está no Debian 13 (nem no
+#     backports); vem do repositório Dux Labs (OBS
+#     home:duxlabs-dev:dux-repo, Debian_13), o mesmo do Polvo OS.
+#     Por isso é Recommends e NÃO Depends: como Depends, o pacote
+#     seria não-instalável num Debian puro.
+#   dbus: barramento da sessão (notificações, NM, logind); sem ele
+#     os recursos D-Bus ficam "indisponível", sem travar o shell.
+#   libegl1, libgles2: backend GLES2 (dlopen); sem elas o shell usa
+#     o backend por software.
+#   xwayland: janelas X11 no compositor próprio (Fase 12). Pacote
+#     2:24.1.6-1 no trixie (883 kB), /usr/bin/Xwayland — sem ele
+#     o spawn falha limpo e a sessão segue sem X11 (ver ADR 0023).
+Recommends: niri, dbus, libegl1, libgles2, xwayland
+# Suggests: o que o niri-polvo.kdl lança (autostart) ou o shell usa
+# quando existe. Todos verificados no índice do trixie em 2026-12-08.
+#   foot: terminal (Mod+T e apps com Terminal=true).
+#   swaybg: papel de parede (spawn-at-startup do niri-polvo.kdl).
+#   mako-notifier: notificações até a central própria assumir
+#     (ADR 0011; o pacote se chama mako-notifier, não "mako").
+#   network-manager-gnome: nm-applet (menu de Wi-Fi).
+#   gnome-keyring: cofre de senhas (spawn-at-startup).
+Suggests: foot, swaybg, mako-notifier, network-manager-gnome, gnome-keyring
+Description: Polvo Desktop - ambiente gráfico independente (0.1)
+ Ambiente gráfico Linux independente, inspirado no GNOME, com shell
+ e renderizador próprios, sobre o compositor Niri (1ª geração).
+ O pacote traz os binários polvo-shell, polvo-settings e
+ polvo-runner, a sessão Wayland "Polvo Desktop" (Niri com a
+ configuração do Polvo) e um exemplo de configuração.
+ .
+ A Fase 12 inclui o binário polvo-compositor (o compositor
+ próprio, 2ª geração, experimental) e a sessão Wayland
+ "Polvo Desktop (compositor próprio)" — ela aparece no seletor
+ de sessão do login, mas NÃO é o padrão: o padrão continua a
+ sessão Niri.
+ .
+ Sem o Niri (repositório Dux Labs, fora do Debian) a sessão não
+ inicia, mas os binários e o `polvo-settings` continuam usáveis.

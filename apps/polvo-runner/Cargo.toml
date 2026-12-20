@@ -1,0 +1,11 @@
+[package]
+name = "polvo-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lançador do Polvo Desktop (Fase 4)"
+
+[dependencies]
+polvo-core = { path = "../../crates/polvo-core" }
+polvo-apps = { path = "../../crates/polvo-apps" }

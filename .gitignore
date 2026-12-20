@@ -1,0 +1,37 @@
+# Build Rust
+/target/
+**/*.rs.bk
+
+# Sysroot e ferramentas locais de desenvolvimento
+/.sysroot/
+
+# Evidência bruta das fases (logs, screendumps, discos e ISOs).
+# O histórico resumido fica em docs/STATUS.md e nas ADRs.
+/docs/evidence/
+
+# Artefatos de empacotamento gerados localmente
+/packaging/build/*.deb
+*.deb
+*.iso
+*.img
+*.qcow2
+*.vdi
+*.vmdk
+
+# Arquivos locais e de editor
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Segredos locais nunca devem ser versionados
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# Cargo.lock é versionado de propósito: o workspace produz binários
+# e o lock mantém os builds reproduzíveis.

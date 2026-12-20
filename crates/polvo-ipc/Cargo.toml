@@ -1,0 +1,12 @@
+[package]
+name = "polvo-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "IPC do Niri para o Polvo Desktop (tipos e socket; eventos na Fase 2)"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,44 @@
+[package]
+name = "polvo-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Compositor proprio do Polvo Desktop (Smithay) — Fase 10: preparacao. A 1a geracao (shell sobre Niri) continua sendo o caminho funcional."
+
+[lib]
+name = "polvo_compositor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "polvo-compositor"
+path = "src/main.rs"
+
+[dependencies]
+polvo-core = { path = "../polvo-core" }
+polvo-ipc = { path = "../polvo-ipc" }
+polvo-session = { path = "../polvo-session" }
+# Fase 11: a sessão local roda o `polvo-shell` sobre o
+# `LocalWindowManager` (o shell não depende do compositor —
+# o sentido é compositor -> shell, sem ciclo).
+polvo-shell = { path = "../polvo-shell" }
+smithay.workspace = true
+drm.workspace = true
+gbm.workspace = true
+calloop.workspace = true
+drm-fourcc.workspace = true
+log.workspace = true
+# Fase 15: ioctls do VT (`KDSETMODE`/`VT_ACTIVATE`, ver `vt.rs`).
+libc.workspace = true
+
+[dev-dependencies]
+# Fase 11: cliente Wayland de teste (in-process, via
+# `UnixStream::pair` + `DisplayHandle::insert_client`) para
+# provar o display servidor sem socket em disco nem env.
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+# Fase 20: o cliente Wayland REAL (`polvo-wayland`) contra a
+# sessão local, pelo socket de escuta — prova o `present_shm`
+# de ponta a ponta (o teste do `wl_shm` do polvo-shell).
+polvo-wayland = { path = "../polvo-wayland" }

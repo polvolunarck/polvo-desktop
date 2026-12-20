@@ -1,0 +1,14 @@
+# RASCUNHO - FASE 9. Nao habilitar: a sessao e lancada pelo greeter.
+[Unit]
+Description=Polvo Desktop Shell
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/polvo-shell
+Restart=on-failure
+RestartSec=2
+
+[Install]
+# Sem WantedBy de proposito ate a Fase 9 validar o fluxo de sessao.

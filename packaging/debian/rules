@@ -1,0 +1,41 @@
+#!/usr/bin/make -f
+# debian/rules — build do polvo-desktop com debhelper.
+#
+# ESTADO (Fase 9, 2026-12-08): este rules NÃO foi executado via
+# debuild neste host (falta o toolchain debhelper/cargo no host e
+# a tarefa proíbe instalar). O .deb 0.1.0-1 foi montado com
+# `dpkg-deb --build` a partir de uma árvore de staging (ver
+# packaging/README.md e a ADR 0016). Este rules existe para o build
+# futuro com debhelper — e para documentar o passo que a lição do
+# Polvo OS (build #75) exige: o `chmod +x` explícito nos binários
+# e no lançador, porque nenhum transporte (Contents API do GitHub,
+# tar, cp) pode presumir que preserva o bit executável.
+#
+# Quando houver um ambiente com debhelper + cargo:
+#   dpkg-buildpackage -us -uc
+# gera polvo-desktop_0.1.0-1_amd64.deb com os mesmos arquivos que
+# a montagem por dpkg-deb.
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked
+	# Lição do Polvo OS (build #75): garantir +x no build, nunca
+	# presumir que o transporte preserva o modo.
+	chmod 755 target/release/polvo-shell target/release/polvo-settings target/release/polvo-runner
+	chmod 755 packaging/session/polvo-desktop-session
+
+override_dh_auto_test:
+	cargo test --workspace --locked
+
+override_dh_auto_install:
+	dh_auto_install
+	install -D -m 755 target/release/polvo-shell debian/polvo-desktop/usr/bin/polvo-shell
+	install -D -m 755 target/release/polvo-settings debian/polvo-desktop/usr/bin/polvo-settings
+	install -D -m 755 target/release/polvo-runner debian/polvo-desktop/usr/bin/polvo-runner
+	install -D -m 755 packaging/session/polvo-desktop-session debian/polvo-desktop/usr/bin/polvo-desktop-session
+	install -D -m 644 packaging/session/niri-polvo.kdl debian/polvo-desktop/usr/share/polvo-desktop/niri-polvo.kdl
+	install -D -m 644 packaging/session/polvo.desktop debian/polvo-desktop/usr/share/wayland-sessions/polvo.desktop
+	install -D -m 644 packaging/config-example/config.toml.example debian/polvo-desktop/usr/share/polvo-desktop/config.toml.example
+	install -D -m 644 packaging/README.md debian/polvo-desktop/usr/share/doc/polvo-desktop/README.packaging.md
