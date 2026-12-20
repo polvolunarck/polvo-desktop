@@ -105,7 +105,10 @@ impl LocalSession {
         // não trava o login).
         match polvo_config::Config::load_or_default() {
             Ok(config) => state.set_config(&config),
-            Err(e) => log::warn!("config inválida ({e}); usando padrões"),
+            Err(e) => {
+                log::warn!("config inválida ({e}); usando padrões");
+                state.set_config(&polvo_config::Config::default());
+            }
         }
         // Saídas do DRM no modelo (a sonda da Fase 10): sem
         // GPU, o modelo fica sem saídas e a sessão roda sem

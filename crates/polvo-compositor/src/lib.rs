@@ -18,6 +18,7 @@
 //! quadro do compositor próprio pode ser provado aqui — o limite
 //! honesto está em `docs/STATUS.md`.
 
+pub mod animation;
 pub mod autostart;
 pub mod backend;
 pub mod compositor;
@@ -46,8 +47,9 @@ pub mod workspace;
 pub mod x11_grab;
 pub mod xwayland;
 
+pub use animation::{Animations, FrameVisual, GhostItem};
 pub use backend::{probe_all, probe_drm, ProbeReport, ProbeStatus};
-pub use compositor::{Compositor, LocalWindowManager};
+pub use compositor::{Compositor, LocalWindowManager, WorkspaceSwitch};
 pub use drm_output::{FrameState, OutputCompositor, OutputCompositorState};
 pub use event_loop::CompositorLoop;
 pub use frame_stats::{stats_path, FrameStats};

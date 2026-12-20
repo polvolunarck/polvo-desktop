@@ -1,10 +1,10 @@
 # STATUS — Polvo Desktop
 
 Atualizado: 2026-12-20 -03 (compositor próprio com
-workspaces dinâmicos estilo GNOME e overview ligado por
-IPC próprio — ADR 0050 e seção no fim deste arquivo;
-antes: layout flutuante/snap/atalhos ADR 0048 e protocolos
-ADR 0049; código-fonte
+animações simples e baratas — ADR 0051 e seção no fim
+deste arquivo; antes: workspaces dinâmicos/overview IPC
+ADR 0050, layout flutuante/snap/atalhos ADR 0048 e
+protocolos ADR 0049; código-fonte
 publicado em https://github.com/polvolunarck/polvo-desktop;
 Fase 36 fechada na VM e Fase 37 preparada localmente,
 ainda não enviada. Histórico das fases anteriores
@@ -4408,3 +4408,64 @@ com painel/dock/overview visíveis na sessão, Ironlake) —
 sem QEMU/GPU neste host. Multi-monitor continua sem layout
 (política por saída, uma saída de layout). Sem shell
 externo, o toque em Super só registra o pedido.
+
+## Compositor: animações simples e baratas (2026-12-20)
+
+Etapa do compositor próprio (ADR 0051), sobre os
+workspaces dinâmicos (ADR 0050) — as animações adiadas
+naquela etapa. Sem ISO/release nova; só código no repo
+`polvo-desktop`. Sem dependência externa nova.
+
+- **Abrir** (180 ms): escala 0,92 → 1 sobre o centro +
+  alfa, no primeiro buffer do toplevel. **Fechar**
+  (160 ms): fantasma-silhueta do quadro (corpo na cor do
+  tema + barra SSD capturada) encolhendo e sumindo — o
+  conteúdo não é preservado, porque a superfície morta é
+  limpa pelo Smithay e não há snapshot pronto; limite
+  honesto na ADR. **Minimizar/restaurar** (180 ms):
+  escala/alfa com a janela desenhável durante a animação
+  e foco/estados imediatos no modelo.
+  **Maximizar/restaurar/snap** (180 ms): geometria
+  interpolada no desenho (configure do tamanho final sai
+  já; tela cheia imediata).
+- **Troca de workspace** (220 ms): deslize horizontal
+  desenhando os dois workspaces (painel/dock não
+  deslizam), por atalho, IPC do shell, ativação, mover
+  seguindo e shell embutido — o modelo regista a troca e
+  o servidor consome no tick. Foco e hit-test mudam já;
+  nova troca no meio redireciona as camadas sem salto e
+  sem travar a entrada. Nova ação na janela também parte
+  do visual corrente; arrastar cancela a animação dela.
+- **Desligável** pela config `animations` (o compositor
+  passa a honrá-la): desligado = comportamento imediato
+  anterior, sem transform nem fantasma, custo zero. Sem
+  animação ativa, nenhum quadro é pedido pelas animações;
+  o dano marcado é a região animada (o tracker do
+  `DrmCompositor` já danifica elemento movido/com alfa
+  mudado). Sem FBO/textura nova nem alocação nova por
+  quadro além dos `Vec` do plano que já existiam; custo
+  estimado no Ironlake na ADR (alfa na área da janela por
+  ~180 ms; até ~2× fragmentos no deslize por ~220 ms).
+- **Código novo fora do `server.rs`:** `animation.rs`
+  (interpolação pura, estado, tick, fantasma); servidor
+  só wiring e os tipos do plano com alfa/escala.
+
+**Provado em teste automatizado:** interpolação
+início/meio/fim e redirecionamento (geometria,
+minimizar↔restaurar, deslize com volta e terceiro
+workspace), abertura com alfa/escala no plano, os dois
+workspaces no plano durante o deslize com foco imediato
+e hit-test do modelo, maximizar/snap com escala
+interpolada, minimizar ainda desenhável e fora do plano
+no fim, fantasma após a janela sair do modelo sumindo
+no fim, e config desligada imediata em tudo. 461 testes
+aprovados nas duas toolchains (stable 1.100.1 e Rust
+1.85.1; eram 445), clippy `--all-targets -D warnings` e
+`fmt --check` limpos nas duas.
+
+**NÃO provado:** VM e hardware real (animação vista na
+tela, suavidade/vsync, custo no Ironlake, visual do
+fantasma) — sem QEMU/GPU neste host. Conteúdo da janela
+fechada não é preservado no fantasma (silhueta), título
+da barra fora do fantasma e fantasma na frente das
+janelas, não na posição exata de empilhamento.

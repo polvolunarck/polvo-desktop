@@ -341,6 +341,7 @@ impl ServerState {
         }
         // focus_window desminimiza e traz para a frente.
         self.restore_window(window_id);
+        self.tick_animations();
         self.refresh_keyboard_focus();
         self.sync_toplevel_states();
         log::debug!("ativação: janela {window_id} focada");

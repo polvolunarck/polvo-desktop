@@ -51,9 +51,10 @@ use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::input::pointer::GrabStartData;
 use smithay::reexports::wayland_server::protocol::wl_surface;
-use smithay::utils::Transform;
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, Size, SERIAL_COUNTER};
+use smithay::utils::{Rectangle, Transform};
 
+use crate::animation::{map_rect, FrameVisual};
 use crate::input::{PressState, BTN_LEFT};
 use crate::layout::{Edges, Rect};
 use crate::server::{PolvoRenderElement, ServerState};
@@ -387,18 +388,24 @@ impl ServerState {
     /// Elementos da barra da janela dona desta superfície,
     /// empurrados no vetor do quadro (frente→fundo dentro
     /// da barra: glifos primeiro, fundo por último).
-    /// Buffers reusados; sem alocação nova.
+    /// Buffers reusados; sem alocação nova. `visual` é o
+    /// quadro animado da janela (ADR 0051): a barra segue
+    /// posição/escala/alfa dele. Quem decide se a janela
+    /// desenha é o plano de render (janela saindo no
+    /// deslize/minimizando mantém a barra); aqui só a
+    /// altura da barra importa.
     pub(crate) fn push_decoration_elements(
         &mut self,
         renderer: &mut GlesRenderer,
         surface: &wl_surface::WlSurface,
         scale: f64,
+        visual: Option<FrameVisual>,
         elements: &mut Vec<PolvoRenderElement>,
     ) {
         let Some(window_id) = self.window_ids.get(surface).copied() else {
             return;
         };
-        if self.titlebar_height(window_id) == 0 || !self.window_visible(window_id) {
+        if self.titlebar_height(window_id) == 0 {
             return;
         }
         let (geometry, focused, placement) = {
@@ -409,11 +416,31 @@ impl ServerState {
             (window.geometry, window.focused, window.placement)
         };
         let rects = titlebar_rects(geometry, focused, placement == Placement::Maximized);
+        // Retângulos no espaço visual (animação) ou os do
+        // modelo, sem animação.
+        let visual = visual.unwrap_or_else(|| FrameVisual::of_frame(geometry));
+        let mapped: [(crate::animation::RectF, [f32; 4]); RECT_COUNT] = std::array::from_fn(|i| {
+            let (rect, color) = rects[i];
+            (
+                map_rect(
+                    geometry,
+                    visual.rect,
+                    (rect.0 as f32, rect.1 as f32, rect.2 as f32, rect.3 as f32),
+                ),
+                color,
+            )
+        });
         let Some(decoration) = self.protocols.decorations.get_mut(surface) else {
             return;
         };
-        for (buffer, (rect, color)) in decoration.buffers.iter_mut().zip(rects.iter()) {
-            buffer.update((rect.2.max(0), rect.3.max(0)), *color);
+        for (buffer, (rect, color)) in decoration.buffers.iter_mut().zip(mapped.iter()) {
+            buffer.update(
+                (
+                    rect.2.round().max(0.0) as i32,
+                    rect.3.round().max(0.0) as i32,
+                ),
+                *color,
+            );
         }
         // Título rasterizado (cache em `refresh_decoration_title`).
         self.refresh_decoration_title(surface);
@@ -423,17 +450,36 @@ impl ServerState {
             .get(surface)
             .and_then(|d| d.title_buffer.as_ref())
             .and_then(|buffer| {
+                let title_rect = map_rect(
+                    geometry,
+                    visual.rect,
+                    (
+                        (geometry.0 + TITLE_PADDING) as f32,
+                        geometry.1 as f32,
+                        title_max_width(geometry) as f32,
+                        TITLEBAR_HEIGHT as f32,
+                    ),
+                );
                 let location = Point::from((
-                    ((geometry.0 + TITLE_PADDING) as f64 * scale).round(),
-                    (geometry.1 as f64 * scale).round(),
+                    (title_rect.0 as f64 * scale).round(),
+                    (title_rect.1 as f64 * scale).round(),
                 ));
                 MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     location,
                     buffer,
-                    None,
-                    None,
-                    Some((title_max_width(geometry), TITLEBAR_HEIGHT).into()),
+                    Some(visual.alpha),
+                    Some(Rectangle::new(
+                        Point::from((0.0, 0.0)),
+                        Size::from((title_max_width(geometry) as f64, TITLEBAR_HEIGHT as f64)),
+                    )),
+                    Some(
+                        (
+                            title_rect.2.round().max(0.0) as i32,
+                            title_rect.3.round().max(0.0) as i32,
+                        )
+                            .into(),
+                    ),
                     Kind::Unspecified,
                 )
                 .ok()
@@ -441,7 +487,7 @@ impl ServerState {
         let Some(decoration) = self.protocols.decorations.get_mut(surface) else {
             return;
         };
-        for (buffer, (rect, _)) in decoration.buffers.iter().zip(rects.iter()).rev() {
+        for (buffer, (rect, _)) in decoration.buffers.iter().zip(mapped.iter()).rev() {
             let location = Point::from((
                 (rect.0 as f64 * scale).round() as i32,
                 (rect.1 as f64 * scale).round() as i32,
@@ -451,7 +497,7 @@ impl ServerState {
                     buffer,
                     location,
                     scale,
-                    1.0,
+                    visual.alpha,
                     Kind::Unspecified,
                 ),
             ));

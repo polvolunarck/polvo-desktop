@@ -26,6 +26,28 @@ use crate::surface::SurfaceRegistry;
 use crate::window::{CompositorWindow, Placement, WindowManagerState};
 use crate::workspace::{Workspace, WorkspaceSet};
 
+/// Troca de workspace registada pelo modelo para o
+/// servidor animar o deslize (ADR 0051): origem e destino
+/// com os índices de ANTES da normalização dinâmica (o
+/// workspace vazio de origem pode sumir ao sair dele, e a
+/// direção do deslize vem destes índices). O servidor
+/// consome o registo no tick (`take_workspace_switch`);
+/// trocar de novo antes do tick substitui o registo — o
+/// deslize parte do estado corrente, sem fila.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSwitch {
+    /// Workspace de origem.
+    pub from_id: u64,
+    /// Índice 1-based da origem antes da troca.
+    pub from_index: u8,
+    /// Workspace de destino.
+    pub to_id: u64,
+    /// Índice 1-based do destino antes da troca.
+    pub to_index: u8,
+    /// Saída da troca.
+    pub output: String,
+}
+
 /// O compositor próprio (estado; sem loop de eventos nesta fase).
 pub struct Compositor {
     outputs: OutputSet,
@@ -52,6 +74,13 @@ pub struct Compositor {
     /// modelo não fecha a janela por conta própria — quem
     /// fecha é o cliente, ao destruir o toplevel.
     close_requests: VecDeque<u64>,
+    /// Última troca de workspace aguardando o servidor
+    /// animar o deslize (ADR 0051; ver `WorkspaceSwitch`).
+    workspace_switch: Option<WorkspaceSwitch>,
+    /// Janela desminimizada por `focus_window` aguardando o
+    /// servidor animar o restaurar (ADR 0051). Só a última:
+    /// o tick consome a cada 16 ms.
+    unminimized_window: Option<u64>,
 }
 
 impl Compositor {
@@ -70,6 +99,8 @@ impl Compositor {
             shutdown_requested: false,
             panel_height: polvo_config::Config::default().panel_height as i32,
             close_requests: VecDeque::new(),
+            workspace_switch: None,
+            unminimized_window: None,
         }
     }
 
@@ -228,13 +259,19 @@ impl Compositor {
     /// workspace dela — é o comportamento do GNOME, e é o
     /// que o clique num cartão do overview espera.
     pub fn focus_window(&mut self, id: u64) -> bool {
-        let Some(workspace_id) = self.windows.get(id).map(|w| w.workspace_id) else {
+        let Some((workspace_id, was_minimized)) =
+            self.windows.get(id).map(|w| (w.workspace_id, w.minimized))
+        else {
             return false;
         };
         if self.workspaces.focused().map(|ws| ws.id) != Some(workspace_id) {
             self.activate_workspace(workspace_id);
         }
         self.windows.set_minimized(id, false);
+        if was_minimized {
+            // O servidor anima o restaurar no tick (ADR 0051).
+            self.unminimized_window = Some(id);
+        }
         if !self.windows.focus(id) {
             return false;
         }
@@ -627,16 +664,46 @@ impl Compositor {
         self.shutdown_requested
     }
 
+    /// Troca de workspace pendente para o servidor animar
+    /// o deslize (drena o registo; ADR 0051).
+    pub fn take_workspace_switch(&mut self) -> Option<WorkspaceSwitch> {
+        self.workspace_switch.take()
+    }
+
+    /// Janela desminimizada por foco pendente para o
+    /// servidor animar o restaurar (drena; ADR 0051).
+    pub fn take_unminimized_window(&mut self) -> Option<u64> {
+        self.unminimized_window.take()
+    }
+
     fn activate_workspace(&mut self, id: u64) -> bool {
         let previous = self.workspaces.focused().map(|ws| ws.id);
         if previous == Some(id) {
             return true;
         }
+        // Índices ANTES da ativação/normalização: a origem
+        // vazia pode sumir ao sair dela e a direção do
+        // deslize (ADR 0051) vem daqui.
+        let switch = previous.and_then(|from_id| {
+            let from_index = self.workspaces.index_on_output(from_id)?;
+            let to_index = self.workspaces.index_on_output(id)?;
+            let output = self.workspaces.get(id)?.output.clone();
+            Some(WorkspaceSwitch {
+                from_id,
+                from_index,
+                to_id: id,
+                to_index,
+                output,
+            })
+        });
         if !self.workspaces.activate(id) {
             return false;
         }
         if let Some(prev) = previous {
             self.previous_workspace = Some(prev);
+        }
+        if switch.is_some() {
+            self.workspace_switch = switch;
         }
         // O foco de janela segue o workspace: vai para a
         // janela mais recentemente usada dele que não esteja
@@ -1060,5 +1127,34 @@ mod tests {
         // Destino inexistente: não cria, não move.
         assert!(!compositor.move_window_to_workspace(b, &WorkspaceReference::Index(9), true));
         assert_eq!(compositor.windows.get(b).unwrap().workspace_id, 1);
+    }
+
+    #[test]
+    fn workspace_switch_and_unminimize_are_recorded_for_animation() {
+        let mut compositor = compositor_with_output();
+        let a = compositor.open_window(Some("a".to_string()), None, None);
+        // Abrir não é troca nem desminimizar.
+        assert_eq!(compositor.take_workspace_switch(), None);
+        assert_eq!(compositor.take_unminimized_window(), None);
+        // Trocar regista origem/destino com índices de antes
+        // da normalização; consumir drena.
+        assert!(compositor.focus_workspace_by_index(2));
+        let switch = compositor.take_workspace_switch().expect("troca registada");
+        assert_eq!(switch.from_index, 1);
+        assert_eq!(switch.to_index, 2);
+        assert_eq!(switch.output, "HDMI-A-1");
+        assert_eq!(compositor.take_workspace_switch(), None);
+        // Trocar para o mesmo workspace não regista nada.
+        assert!(compositor.focus_workspace_by_index(2));
+        assert_eq!(compositor.take_workspace_switch(), None);
+        // Focar minimizada regista o desminimizar; focar de
+        // novo (já restaurada) não.
+        assert!(compositor.focus_workspace_by_index(1));
+        let _ = compositor.take_workspace_switch();
+        assert!(compositor.set_window_minimized(a, true));
+        assert!(compositor.focus_window(a));
+        assert_eq!(compositor.take_unminimized_window(), Some(a));
+        assert!(compositor.focus_window(a));
+        assert_eq!(compositor.take_unminimized_window(), None);
     }
 }

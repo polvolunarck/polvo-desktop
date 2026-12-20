@@ -15,7 +15,9 @@ use std::path::Path;
 pub struct Config {
     /// "dark" ou "light".
     pub theme: String,
-    /// Animações do shell ligadas.
+    /// Animações ligadas: do shell e do compositor próprio
+    /// (abrir/fechar/minimizar/janela, deslize de workspace
+    /// — ADR 0051). Desligado = tudo imediato.
     pub animations: bool,
     /// Posição do dock: "bottom" (única suportada na v1).
     pub dock_position: String,

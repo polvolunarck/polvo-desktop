@@ -38,7 +38,6 @@ use crate::input::{
 use crate::layout::{self, Edges, Rect};
 use crate::server::ServerState;
 use crate::shortcuts::{ShortcutAction, ShortcutMap};
-use crate::surface::SurfaceRole;
 use crate::window::Placement;
 
 /// Resultado de uma tecla tratada pelo compositor.
@@ -68,8 +67,9 @@ pub(crate) struct AltTabState {
 
 impl ServerState {
     /// Aplica a config do usuário: atalhos resolvidos (com
-    /// aviso no log para inválido/duplicado) e altura do
-    /// painel para a área útil do layout.
+    /// aviso no log para inválido/duplicado), altura do
+    /// painel para a área útil do layout e animações
+    /// ligadas/desligadas (ADR 0051).
     pub fn set_config(&mut self, config: &polvo_config::Config) {
         let (map, warnings) = ShortcutMap::from_config(&config.shortcuts);
         for warning in warnings {
@@ -80,6 +80,7 @@ impl ServerState {
         self.compositor
             .borrow_mut()
             .set_panel_height(config.panel_height as i32);
+        self.set_animations_enabled(config.animations);
     }
 
     /// Tamanho lógico da saída da janela (ou da primária, ou
@@ -124,38 +125,6 @@ impl ServerState {
                 .is_some_and(|active| active.id == ws.id),
             None => true,
         }
-    }
-
-    /// A superfície está visível? Layer-shell sempre;
-    /// toplevel/popup/subsuperfície seguem a janela dona
-    /// (pai, no caso de popup/subsuperfície).
-    pub(crate) fn surface_visible(&self, surface_id: u64) -> bool {
-        let role = self
-            .compositor
-            .borrow()
-            .surfaces()
-            .get(surface_id)
-            .map(|s| s.role.clone());
-        match role {
-            Some(SurfaceRole::LayerShell { .. }) | None => true,
-            Some(SurfaceRole::Toplevel) => match self.window_id_for_surface_id(surface_id) {
-                Some(window_id) => self.window_visible(window_id),
-                None => true,
-            },
-            Some(SurfaceRole::Popup { parent }) | Some(SurfaceRole::Subsurface { parent }) => {
-                parent == 0 || self.surface_visible(parent)
-            }
-        }
-    }
-
-    /// Janela do modelo dona de um registro de superfície.
-    fn window_id_for_surface_id(&self, surface_id: u64) -> Option<u64> {
-        let wl_surface = self
-            .surface_ids
-            .iter()
-            .find(|(_, id)| **id == surface_id)
-            .map(|(s, _)| s.clone())?;
-        self.window_ids.get(&wl_surface).copied()
     }
 
     /// `wl_surface` da janela do modelo, se houver.
@@ -320,6 +289,15 @@ impl ServerState {
                 layout::clamp_position(window.restore_geometry.unwrap_or(window.geometry), work)
             }
         };
+        // Animação de geometria (ADR 0051): parte do quadro
+        // visual corrente (incl. o meio de outra animação)
+        // para o quadro final. Tela cheia é imediata (a
+        // barra SSD some nela; animar mostraria a barra
+        // sumindo no meio) e placement igual ao atual não
+        // anima. O modelo e o `configure` mudam já; só o
+        // desenho interpola.
+        let now = std::time::Instant::now();
+        let from_visual = self.window_visual_at(window_id, now);
         if window.minimized {
             self.compositor
                 .borrow_mut()
@@ -329,6 +307,13 @@ impl ServerState {
             .borrow_mut()
             .set_window_placement(window_id, placement);
         self.apply_window_geometry(window_id, rect);
+        if placement == Placement::Fullscreen {
+            self.animations.cancel_window(window_id);
+        } else if rect != window.geometry || window.minimized {
+            if let Some(from) = from_visual {
+                self.animations.start_geometry(window_id, from, now);
+            }
+        }
         // Estados X11 acompanham (maximizado/tela cheia no
         // _NET_WM_STATE que o cliente lê).
         if let Some(x11) = self.x11_surface_for_window(window_id) {
@@ -361,8 +346,11 @@ impl ServerState {
     /// para a próxima focável e o cliente recebe o estado
     /// Suspended. `false` sem janela.
     pub fn minimize_window(&mut self, window_id: u64) -> bool {
-        if self.compositor.borrow().windows().get(window_id).is_none() {
-            return false;
+        match self.compositor.borrow().windows().get(window_id) {
+            None => return false,
+            // Já minimizada: nada a fazer (nem reanimar).
+            Some(window) if window.minimized => return true,
+            Some(_) => {}
         }
         if let Some(id) = self
             .wl_surface_for_window(window_id)
@@ -374,6 +362,13 @@ impl ServerState {
         self.compositor
             .borrow_mut()
             .set_window_minimized(window_id, true);
+        // O modelo minimiza já (foco/estados imediatos); o
+        // desenho encolhe e some (ADR 0051) — o plano mantém
+        // a janela enquanto a animação dura.
+        if let Some(frame) = self.window_frame(window_id) {
+            self.animations
+                .start_minimize(window_id, frame, std::time::Instant::now());
+        }
         self.configure_toplevel(window_id);
         self.sync_toplevel_states();
         log::debug!("janela {window_id}: minimizada");
@@ -382,11 +377,23 @@ impl ServerState {
 
     /// Restaura uma minimizada e foca-a (Alt+Tab, dock).
     pub fn restore_window(&mut self, window_id: u64) -> bool {
-        if self.compositor.borrow().windows().get(window_id).is_none() {
+        let Some(was_minimized) = self
+            .compositor
+            .borrow()
+            .windows()
+            .get(window_id)
+            .map(|w| w.minimized)
+        else {
             return false;
-        }
+        };
         // focus_window desminimiza e traz para a frente.
         self.compositor.borrow_mut().focus_window(window_id);
+        if was_minimized {
+            if let Some(frame) = self.window_frame(window_id) {
+                self.animations
+                    .start_restore(window_id, frame, std::time::Instant::now());
+            }
+        }
         self.damage_window_frame(window_id);
         if let Some(id) = self
             .wl_surface_for_window(window_id)
@@ -423,6 +430,9 @@ impl ServerState {
                 Err(e) => log::warn!("xwayland: close recusado ({e})"),
             }
         }
+        // Sem cliente conhecido: fecha o modelo direto, com
+        // o fantasma de fecho como nos outros caminhos.
+        self.capture_close_ghost(window_id);
         self.compositor.borrow_mut().close_window(window_id)
     }
 
@@ -627,6 +637,10 @@ impl ServerState {
     /// toplevels (Suspended de quem saiu, Activated de quem
     /// entrou) sincronizados.
     fn after_workspace_switch(&mut self) {
+        // Começa o deslize já (consome o registo do modelo)
+        // — o foco e os estados abaixo são imediatos, a
+        // entrada não espera o deslize.
+        self.tick_animations();
         if let Some(output) = self.primary_output_name() {
             let size = self.output_size_for_window(0);
             self.damage_output(&output, (0, 0, size.0, size.1));
@@ -805,6 +819,9 @@ impl ServerState {
         if min_size.1 > 0 {
             min_size.1 += self.titlebar_height(window_id);
         }
+        // Arrastar cancela a animação da janela: o desenho
+        // segue o ponteiro, não a interpolação.
+        self.animations.cancel_window(window_id);
         // A janela arrastada é a focada e fica na frente.
         self.compositor.borrow_mut().focus_window(window_id);
         let grab = WaylandMoveResizeGrab::new(
@@ -996,6 +1013,7 @@ mod tests {
     use crate::input::BTN_LEFT;
     use crate::server::{same_surface, Harness};
     use crate::test_client::shm_buffer;
+    use std::time::{Duration, Instant};
     use wayland_client::protocol::{wl_compositor, wl_seat, wl_shm, wl_surface as client_surface};
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -1555,5 +1573,235 @@ mod tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, polvo_ipc::Event::OverviewToggle)));
+    }
+
+    /// Assenta as animações em curso (relógio futuro no
+    /// tick poda tudo) para o próximo passo do teste partir
+    /// do estado final.
+    fn settle_animations(h: &mut Harness) {
+        h.state
+            .tick_animations_at(Instant::now() + Duration::from_secs(2));
+    }
+
+    /// Item do plano da janela, num instante (animações).
+    fn plan_item(h: &Harness, window_id: u64, at: Instant) -> Option<crate::server::RenderItem> {
+        h.state
+            .render_plan_at("HDMI-A-1", at)
+            .items
+            .into_iter()
+            .find(|item| item.window_id == Some(window_id))
+    }
+
+    #[test]
+    fn open_animation_scales_and_fades_in() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        h.state.set_animations_enabled(true);
+        let t0 = Instant::now();
+        let a = make_window(&mut h, "org.example.OpenAnim");
+        // No meio da abertura: alfa e escala a caminho,
+        // encolhida em direção ao centro do quadro.
+        let middle = plan_item(&h, a.id, t0 + Duration::from_millis(90)).expect("janela no plano");
+        assert!(middle.alpha < 1.0, "alfa da abertura: {}", middle.alpha);
+        assert!(middle.scale.0 < 1.0 && middle.scale.0 > 0.9);
+        assert!(
+            middle.location.x > 360.0,
+            "encolhida: {:?}",
+            middle.location
+        );
+        // No fim: desenho idêntico ao modelo, sem resíduo.
+        let end = plan_item(&h, a.id, t0 + Duration::from_secs(2)).expect("janela no plano");
+        assert_eq!(end.alpha, 1.0);
+        assert_eq!(end.scale, (1.0, 1.0));
+        assert_eq!((end.location.x, end.location.y), (360.0, 207.0));
+    }
+
+    #[test]
+    fn workspace_slide_draws_both_and_retargets_mid_slide() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        h.state.set_animations_enabled(true);
+        let a = make_window(&mut h, "org.example.SlideA");
+        tap(&mut h, &[SUPER], DIGIT_2);
+        let b = make_window(&mut h, "org.example.SlideB");
+        settle_animations(&mut h);
+        // Volta ao 1: deslize para a esquerda — os dois
+        // workspaces no plano, foco já no destino (a
+        // entrada não espera o deslize).
+        tap(&mut h, &[SUPER], DIGIT_1);
+        assert_eq!(focused_id(&h), Some(a.id));
+        let middle_at = Instant::now() + Duration::from_millis(60);
+        let plan = h.state.render_plan_at("HDMI-A-1", middle_at);
+        let item_a = plan
+            .items
+            .iter()
+            .find(|i| i.window_id == Some(a.id))
+            .expect("destino no plano durante o deslize");
+        let item_b = plan
+            .items
+            .iter()
+            .find(|i| i.window_id == Some(b.id))
+            .expect("origem no plano durante o deslize");
+        // Destino entra da esquerda, origem sai à direita.
+        assert!(item_a.visual.unwrap().rect.0 < geometry(&h, a.id).0 as f32);
+        assert!(item_b.visual.unwrap().rect.0 > geometry(&h, b.id).0 as f32);
+        // Trocar de novo no meio do deslize redireciona:
+        // foco imediato no 2; a janela do 1, que mal tinha
+        // entrado, volta para fora da tela (cortada do
+        // plano) e a do 2 continua desenhando.
+        tap(&mut h, &[SUPER], DIGIT_2);
+        assert_eq!(focused_id(&h), Some(b.id));
+        let plan = h
+            .state
+            .render_plan_at("HDMI-A-1", Instant::now() + Duration::from_millis(60));
+        assert!(plan.items.iter().any(|i| i.window_id == Some(b.id)));
+        // No fim, só o workspace ativo desenha.
+        let end = h
+            .state
+            .render_plan_at("HDMI-A-1", Instant::now() + Duration::from_secs(2));
+        assert!(end.items.iter().any(|i| i.window_id == Some(b.id)));
+        assert!(!end.items.iter().any(|i| i.window_id == Some(a.id)));
+        // Janela saindo não recebe clique (hit-test do modelo).
+        tap(&mut h, &[SUPER], DIGIT_1);
+        assert!(h
+            .state
+            .surface_at(500.0, 400.0)
+            .is_some_and(|(s, _)| { same_surface(&s, &a.surface) }));
+    }
+
+    #[test]
+    fn maximize_geometry_animation_and_restore_retarget() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        h.state.set_animations_enabled(true);
+        let a = make_window(&mut h, "org.example.MaxAnim");
+        settle_animations(&mut h);
+        tap(&mut h, &[SUPER], UP);
+        // Modelo já maximizado; o desenho interpola a escala.
+        assert_eq!(placement(&h, a.id), Placement::Maximized);
+        assert_eq!(geometry(&h, a.id), (0, 32, 1920, 1048));
+        let middle = plan_item(&h, a.id, Instant::now() + Duration::from_millis(60))
+            .expect("janela no plano");
+        assert!(
+            middle.scale.0 > 1.0 && middle.scale.0 < 2.4,
+            "escala {}",
+            middle.scale.0
+        );
+        assert_eq!(middle.alpha, 1.0);
+        // Restaurar no meio redireciona sem quebrar: modelo
+        // flutuante já, desenho pousa idêntico no fim.
+        tap(&mut h, &[SUPER], DOWN);
+        assert_eq!(placement(&h, a.id), Placement::Floating);
+        assert_eq!(geometry(&h, a.id), (360, 207, 800, 600));
+        let end =
+            plan_item(&h, a.id, Instant::now() + Duration::from_secs(2)).expect("janela no plano");
+        assert_eq!(end.scale, (1.0, 1.0));
+        assert_eq!(end.alpha, 1.0);
+        // Snap também anima a geometria.
+        tap(&mut h, &[SUPER], LEFT);
+        assert_eq!(placement(&h, a.id), Placement::SnappedLeft);
+        let middle = plan_item(&h, a.id, Instant::now() + Duration::from_millis(60))
+            .expect("janela no plano");
+        assert!(middle.scale.0 != 1.0, "snap sem animação de geometria");
+    }
+
+    #[test]
+    fn minimize_and_restore_animation_keeps_window_drawable() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        h.state.set_animations_enabled(true);
+        let a = make_window(&mut h, "org.example.MinA");
+        let b = make_window(&mut h, "org.example.MinB");
+        settle_animations(&mut h);
+        // Minimizar a focada (Super+Down flutuante): foco
+        // imediato na outra, desenho desvanecendo no plano.
+        tap(&mut h, &[SUPER], DOWN);
+        assert_eq!(focused_id(&h), Some(a.id));
+        let middle = plan_item(&h, b.id, Instant::now() + Duration::from_millis(60))
+            .expect("minimizando ainda no plano");
+        assert!(middle.alpha < 1.0);
+        // No fim da animação, minimizada sai do plano.
+        assert!(plan_item(&h, b.id, Instant::now() + Duration::from_secs(2)).is_none());
+        // Alt+Tab restaura animando e foca já.
+        tap(&mut h, &[ALT], TAB);
+        assert_eq!(focused_id(&h), Some(b.id));
+        let middle = plan_item(&h, b.id, Instant::now() + Duration::from_millis(60))
+            .expect("restaurando no plano");
+        assert!(middle.alpha < 1.0, "alfa do restaurar: {}", middle.alpha);
+        let end = plan_item(&h, b.id, Instant::now() + Duration::from_secs(2))
+            .expect("restaurada no plano");
+        assert_eq!(end.alpha, 1.0);
+        assert_eq!(end.scale, (1.0, 1.0));
+    }
+
+    #[test]
+    fn close_ghost_fades_after_window_is_gone() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        h.state.set_animations_enabled(true);
+        let a = make_window(&mut h, "org.example.GhostA");
+        let b = make_window(&mut h, "org.example.GhostB");
+        settle_animations(&mut h);
+        // Cliente destrói a janela: modelo e foco mudam já;
+        // a silhueta fica desvanecendo no plano.
+        b.toplevel.destroy();
+        b.xdg_surface.destroy();
+        b.surface.destroy();
+        h.pump_n(3);
+        assert_eq!(focused_id(&h), Some(a.id));
+        assert!(h
+            .state
+            .compositor_handle()
+            .borrow()
+            .windows()
+            .get(b.id)
+            .is_none());
+        let plan = h.state.render_plan("HDMI-A-1");
+        assert_eq!(plan.ghosts.len(), 1, "fantasma de fecho: {:?}", plan.ghosts);
+        assert!(plan.ghosts[0].visual.alpha <= 1.0);
+        let middle = h
+            .state
+            .render_plan_at("HDMI-A-1", Instant::now() + Duration::from_millis(60));
+        assert_eq!(middle.ghosts.len(), 1);
+        assert!(middle.ghosts[0].visual.alpha < plan.ghosts[0].visual.alpha);
+        // No fim, nenhum fantasma — sem resíduo no plano.
+        let end = h
+            .state
+            .render_plan_at("HDMI-A-1", Instant::now() + Duration::from_secs(2));
+        assert!(end.ghosts.is_empty());
+    }
+
+    #[test]
+    fn animations_disabled_in_config_is_immediate() {
+        let mut h = Harness::new();
+        h.pump_n(3);
+        let _seat = bind_seat(&mut h);
+        let config = polvo_config::Config {
+            animations: false,
+            ..Default::default()
+        };
+        h.state.set_config(&config);
+        assert!(!h.state.animations_enabled());
+        let a = make_window(&mut h, "org.example.NoAnim");
+        // Abrir, maximizar e trocar: tudo imediato, sem
+        // alfa/escala/fantasma em instante nenhum.
+        let item = plan_item(&h, a.id, Instant::now()).expect("janela no plano");
+        assert_eq!((item.alpha, item.scale), (1.0, (1.0, 1.0)));
+        tap(&mut h, &[SUPER], UP);
+        let item = plan_item(&h, a.id, Instant::now()).expect("janela no plano");
+        assert_eq!((item.alpha, item.scale), (1.0, (1.0, 1.0)));
+        tap(&mut h, &[SUPER], DIGIT_2);
+        assert!(h.state.render_plan("HDMI-A-1").is_empty());
+        tap(&mut h, &[SUPER], DIGIT_1);
+        a.toplevel.destroy();
+        a.xdg_surface.destroy();
+        a.surface.destroy();
+        h.pump_n(3);
+        assert!(h.state.render_plan("HDMI-A-1").ghosts.is_empty());
     }
 }

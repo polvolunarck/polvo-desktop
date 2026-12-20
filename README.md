@@ -31,7 +31,10 @@ O projeto tem duas gerações que coexistem:
   fracionária com viewporter, xdg-activation, seleção primária
   entre clientes Wayland, cursor-shape, workspaces dinâmicos
   estilo GNOME (um vazio sempre no fim, mover janela com
-  Super+Shift+1..9) e IPC próprio no mesmo formato do Niri —
+  Super+Shift+1..9), animações simples (abrir/fechar/
+  minimizar, maximizar/snap e deslize de workspace,
+  desligáveis com `animations = false`) e IPC próprio no
+  mesmo formato do Niri —
   é por ele que o shell mostra painel, dock e overview (toque
   em Super) com as janelas reais nesta sessão. Ele é uma
   opção experimental e não substitui o GNOME como sessão padrão atual

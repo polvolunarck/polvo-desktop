@@ -331,6 +331,10 @@ impl ServerState {
             changed
         };
         if changed {
+            // Troca de workspace/restaurar pelo shell anima
+            // como pelo atalho (consome os registos do
+            // modelo — ADR 0051).
+            self.tick_animations();
             if let Some(output) = self.primary_output_name() {
                 let size = self.output_size_for_window(0);
                 self.damage_output(&output, (0, 0, size.0, size.1));

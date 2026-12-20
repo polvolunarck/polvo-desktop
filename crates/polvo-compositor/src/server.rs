@@ -76,6 +76,7 @@ use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement
 use smithay::backend::renderer::element::render_elements;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::utils::RescaleRenderElement;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
@@ -90,7 +91,9 @@ use smithay::reexports::wayland_server::protocol::{
     wl_buffer, wl_output, wl_seat, wl_shm, wl_surface,
 };
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
-use smithay::utils::{Logical, Physical, Point, Rectangle, Serial, Size, SERIAL_COUNTER};
+use smithay::utils::{
+    Logical, Physical, Point, Rectangle, Scale as ElementScale, Serial, Size, SERIAL_COUNTER,
+};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     add_post_commit_hook, add_pre_commit_hook, with_states, with_surface_tree_downward,
@@ -118,6 +121,7 @@ use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState}
 use smithay::xwayland::xwm::{ResizeEdge, X11Surface, X11Window, X11Wm, XwmHandler, XwmId};
 use smithay::xwayland::XWaylandClientData;
 
+use crate::animation::{map_rect, Animations, FrameVisual, GhostItem};
 use crate::backend::{self, EglBackend};
 use crate::compositor::{Compositor, LocalWindowManager};
 use crate::drm_output::{FrameState, OutputCompositor};
@@ -144,6 +148,10 @@ render_elements! {
     Solid=SolidColorRenderElement,
     Title=MemoryRenderBufferRenderElement<GlesRenderer>,
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    // Superfície escalada pela animação (abrir/minimizar/
+    // geometria — ADR 0051): mesma textura, geometria
+    // interpolada; sem animação o elemento vai direto.
+    Scaled=RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
 }
 
 /// Um item do plano de renderização de uma saída: a superfície
@@ -154,8 +162,51 @@ render_elements! {
 pub struct RenderItem {
     /// A superfície Wayland.
     pub surface: wl_surface::WlSurface,
-    /// Posição em px físicos na saída.
+    /// Posição visual em px físicos na saída (com a
+    /// animação aplicada — sem animação, a do modelo).
     pub location: Point<f64, Physical>,
+    /// Alfa do elemento (animação; 1 sem animação).
+    pub alpha: f32,
+    /// Escala do elemento em relação ao tamanho do buffer
+    /// (animação de abertura/geometria; `(1, 1)` sem
+    /// animação — o elemento nem é embrulhado).
+    pub scale: (f64, f64),
+    /// Janela dona da superfície, se houver (toplevel e
+    /// filhos dela; layer-shell não tem).
+    pub window_id: Option<u64>,
+    /// Quadro visual da janela dona (para a decoração SSD
+    /// seguir a animação); `None` sem janela dona.
+    pub visual: Option<FrameVisual>,
+}
+
+/// Plano de renderização de uma saída: superfícies em
+/// ordem de empilhamento (fundo → topo) mais os fantasmas
+/// de janelas fechadas ainda desvanecendo (ADR 0051).
+/// Deref para a fatia de itens — quem só quer as
+/// superfícies usa o plano como antes.
+#[derive(Debug, Clone, Default)]
+pub struct RenderPlan {
+    /// Superfícies do plano, fundo → topo.
+    pub items: Vec<RenderItem>,
+    /// Fantasmas de fecho vivos neste instante.
+    pub ghosts: Vec<GhostItem>,
+}
+
+impl std::ops::Deref for RenderPlan {
+    type Target = [RenderItem];
+
+    fn deref(&self) -> &[RenderItem] {
+        &self.items
+    }
+}
+
+impl IntoIterator for RenderPlan {
+    type Item = RenderItem;
+    type IntoIter = std::vec::IntoIter<RenderItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
 }
 
 /// A seleção (clipboard) corrente, como o servidor a conhece:
@@ -237,7 +288,7 @@ pub struct ServerState {
     /// (registrada como Popup em `surface_ids`, NUNCA em
     /// `window_ids` — um popup X11 não é janela focável; ver
     /// `register_x11_popup_surface`, Fase 18, ADR 0035).
-    x11_popup_surfaces: HashMap<X11Window, wl_surface::WlSurface>,
+    pub(crate) x11_popup_surfaces: HashMap<X11Window, wl_surface::WlSurface>,
     /// Saídas Wayland anunciadas, por nome do modelo.
     pub(crate) outputs: HashMap<String, Output>,
     /// `wl_surface` → id no `SurfaceRegistry`.
@@ -378,6 +429,10 @@ pub struct ServerState {
     /// Janelas X11 mapeadas → a `X11Surface` (para close/
     /// maximize/geometria pedidos por atalho ou placement).
     pub(crate) x11_surfaces: HashMap<X11Window, X11Surface>,
+    /// Animações (abrir/fechar/minimizar/geometria/deslize
+    /// de workspace — ADR 0051; lógica em `animation.rs`,
+    /// desligável pela config `animations`).
+    pub(crate) animations: Animations,
 }
 
 /// Tamanho lógico do cursor software (contorno), em px.
@@ -470,6 +525,7 @@ impl ServerState {
             super_tap: SuperTap::default(),
             ipc: IpcServer::new(),
             x11_surfaces: HashMap::new(),
+            animations: Animations::default(),
         }
     }
 
@@ -902,7 +958,7 @@ impl ServerState {
     }
 
     /// A `wl_surface` de um registro do modelo, se houver.
-    fn wl_surface_for(&self, id: u64) -> Option<wl_surface::WlSurface> {
+    pub(crate) fn wl_surface_for(&self, id: u64) -> Option<wl_surface::WlSurface> {
         self.surface_ids
             .iter()
             .find(|(_, sid)| **sid == id)
@@ -1142,6 +1198,11 @@ impl ServerState {
     /// Devolve quantos quadros foram enfileirados. Sem GPU, sem
     /// dano ou com o seat pausado, devolve 0 — sem erro.
     pub fn present_frames(&mut self) -> usize {
+        // Animações avançam e marcam o dano da região
+        // animada antes de decidir o quadro (ADR 0051) —
+        // mesmo sem GPU/sessão ativa, para os registos do
+        // modelo serem consumidos e nada ficar preso.
+        self.tick_animations();
         if !self.session_active {
             return 0;
         }
@@ -1195,15 +1256,36 @@ impl ServerState {
                 .get(&name)
                 .map(|o| o.scale_120 as f64 / 120.0)
                 .unwrap_or(1.0);
+            // Fantasmas de fecho logo abaixo do cursor
+            // (silhueta desvanecendo — ADR 0051).
+            self.push_ghost_elements(&plan, scale, &mut elements);
             for (item, element) in plan.iter().zip(surface_elements).rev() {
                 self.push_decoration_elements(
                     &mut graphics.renderer,
                     &item.surface,
                     scale,
+                    item.visual,
                     &mut elements,
                 );
                 if let Some(element) = element {
-                    elements.push(PolvoRenderElement::Surface(element));
+                    if item.scale == (1.0, 1.0) {
+                        elements.push(PolvoRenderElement::Surface(element));
+                    } else {
+                        // Escala da animação em torno do canto
+                        // visual do elemento (a posição já é a
+                        // visual; só o tamanho interpola).
+                        let origin = Point::from((
+                            item.location.x.round() as i32,
+                            item.location.y.round() as i32,
+                        ));
+                        elements.push(PolvoRenderElement::Scaled(
+                            RescaleRenderElement::from_element(
+                                element,
+                                origin,
+                                ElementScale::from((item.scale.0, item.scale.1)),
+                            ),
+                        ));
+                    }
                 }
             }
             log::debug!(
@@ -1257,7 +1339,17 @@ impl ServerState {
     /// mapeadas nela, em ordem de empilhamento (fundo → topo),
     /// com a posição em px físicos. É a parte testável sem
     /// GPU do `render_elements` (que só importa os buffers).
-    pub fn render_plan(&self, output_name: &str) -> Vec<RenderItem> {
+    pub fn render_plan(&self, output_name: &str) -> RenderPlan {
+        self.render_plan_at(output_name, Instant::now())
+    }
+
+    /// Plano de renderização num instante (o relógio é
+    /// injetado para os testes provarem início/meio/fim da
+    /// interpolação sem dormir). Com animações desligadas,
+    /// o plano é exatamente o de antes da ADR 0051:
+    /// posição do modelo, alfa 1, escala 1, sem fantasmas e
+    /// sem janela de outro workspace/minimizada.
+    pub fn render_plan_at(&self, output_name: &str, now: Instant) -> RenderPlan {
         let scale = self
             .compositor
             .borrow()
@@ -1265,6 +1357,13 @@ impl ServerState {
             .get(output_name)
             .map(|o| o.scale_120 as f64 / 120.0)
             .unwrap_or(1.0);
+        let output_width = self
+            .compositor
+            .borrow()
+            .outputs()
+            .get(output_name)
+            .map(|o| o.logical_size().0 as f32)
+            .unwrap_or(0.0);
         let borrowed = self.compositor.borrow();
         let mut records: Vec<&ModelSurface> = borrowed
             .surfaces()
@@ -1272,24 +1371,18 @@ impl ServerState {
             .into_iter()
             .filter(|s| s.output.as_deref() == Some(output_name))
             // Janela minimizada ou de outro workspace não
-            // desenha (nem recebe clique — o hit-test usa
-            // este plano).
-            .filter(|s| self.surface_visible(s.id))
+            // desenha — exceto enquanto a animação dela (ou
+            // o deslize do workspace dela) está em curso
+            // (ADR 0051). O hit-test filtra à parte: só a
+            // janela visível de verdade recebe clique.
+            .filter(|s| self.surface_renderable_at(s.id, now))
             .collect();
         // Ordem de empilhamento: Background < Bottom < toplevel
         // < Top < popup < Overlay; dentro da mesma classe, a
         // ordem de empilhamento do modelo (focar traz para a
         // frente); subsuperfície fica logo acima do pai.
         let stacking = |s: &ModelSurface| {
-            let window_id = match &s.role {
-                SurfaceRole::Subsurface { parent } | SurfaceRole::Popup { parent } => self
-                    .wl_surface_for(*parent)
-                    .and_then(|ws| self.window_ids.get(&ws).copied()),
-                _ => self
-                    .wl_surface_for(s.id)
-                    .and_then(|ws| self.window_ids.get(&ws).copied()),
-            };
-            window_id
+            self.owner_window_id(s)
                 .map(|id| borrowed.windows().stacking_index(id))
                 .unwrap_or(0)
         };
@@ -1317,16 +1410,112 @@ impl ServerState {
             let above_parent = matches!(s.role, SurfaceRole::Subsurface { .. }) as usize;
             (class, stacking(s), above_parent, s.id)
         });
-        records
-            .into_iter()
-            .filter_map(|s| {
-                let surface = self.wl_surface_for(s.id)?;
-                Some(RenderItem {
-                    surface,
-                    location: Point::from((s.x as f64 * scale, s.y as f64 * scale)),
-                })
-            })
-            .collect()
+        let mut items = Vec::with_capacity(records.len());
+        for record in records {
+            let Some(surface) = self.wl_surface_for(record.id) else {
+                continue;
+            };
+            let window_id = self.owner_window_id(record);
+            let mut location = Point::from((record.x as f64 * scale, record.y as f64 * scale));
+            let mut alpha = 1.0;
+            let mut element_scale = (1.0, 1.0);
+            let mut visual = None;
+            if self.animations.enabled() {
+                if let Some(window_id) = window_id {
+                    if let Some(frame_visual) = self.window_visual_at(window_id, now) {
+                        visual = Some(frame_visual);
+                        let frame = borrowed
+                            .windows()
+                            .get(window_id)
+                            .map(|w| w.geometry)
+                            .unwrap_or((0, 0, 0, 0));
+                        if !frame_visual.is_identity(frame) {
+                            // Totalmente fora da saída no
+                            // deslize: não desenha (a camada
+                            // já saiu; o elemento só custaria)
+                            // — exceto o workspace ativo: a
+                            // janela que está entrando fica no
+                            // plano (hit-test do modelo e frame
+                            // callbacks não esperam o deslize).
+                            let workspace_id =
+                                borrowed.windows().get(window_id).map(|w| w.workspace_id);
+                            let sliding_out = workspace_id.is_some_and(|ws| {
+                                self.animations.workspace_offset(ws, now).is_some()
+                                    && borrowed
+                                        .workspaces()
+                                        .active_on(output_name)
+                                        .is_some_and(|active| active.id != ws)
+                            });
+                            if sliding_out
+                                && output_width > 0.0
+                                && (frame_visual.rect.0 + frame_visual.rect.2 <= 0.0
+                                    || frame_visual.rect.0 >= output_width)
+                            {
+                                continue;
+                            }
+                            // Toplevel: a referência é o
+                            // retângulo de conteúdo do quadro
+                            // (quadro menos a barra), não o
+                            // tamanho do buffer — no
+                            // maximizar, o buffer novo ainda
+                            // não chegou e o conteúdo tem de
+                            // esticar até o quadro visual, não
+                            // ficar no tamanho antigo dentro
+                            // dele. Filhos (popup/subsurface)
+                            // mapeiam pelo retângulo deles.
+                            let reference = if matches!(record.role, SurfaceRole::Toplevel) {
+                                let bar = self.titlebar_height(window_id);
+                                (
+                                    frame.0 as f32,
+                                    (frame.1 + bar) as f32,
+                                    frame.2 as f32,
+                                    (frame.3 - bar).max(0) as f32,
+                                )
+                            } else {
+                                (
+                                    record.x as f32,
+                                    record.y as f32,
+                                    record.width as f32,
+                                    record.height as f32,
+                                )
+                            };
+                            let mapped = map_rect(frame, frame_visual.rect, reference);
+                            location =
+                                Point::from((mapped.0 as f64 * scale, mapped.1 as f64 * scale));
+                            element_scale = (
+                                if record.width > 0 {
+                                    mapped.2 as f64 / record.width as f64
+                                } else {
+                                    1.0
+                                },
+                                if record.height > 0 {
+                                    mapped.3 as f64 / record.height as f64
+                                } else {
+                                    1.0
+                                },
+                            );
+                            alpha = frame_visual.alpha;
+                        }
+                    }
+                }
+            }
+            items.push(RenderItem {
+                surface,
+                location,
+                alpha,
+                scale: element_scale,
+                window_id,
+                visual,
+            });
+        }
+        // Fantasmas só na saída primária (o layout é de uma
+        // saída; o fantasma nasceu nela).
+        let ghosts = if self.primary_output_name().as_deref() == Some(output_name) {
+            self.animations.ghost_items(now)
+        } else {
+            Vec::new()
+        };
+        RenderPlan { items, ghosts }
     }
 
     /// Elementos de renderização de uma saída, a partir do
@@ -1366,7 +1555,7 @@ impl ServerState {
                     &item.surface,
                     states,
                     item.location,
-                    1.0,
+                    item.alpha,
                     Kind::Unspecified,
                 )
             });
@@ -1882,6 +2071,14 @@ impl ServerState {
         let output = self.primary_output_name()?;
         let borrowed = self.compositor.borrow();
         for item in self.render_plan(&output).into_iter().rev() {
+            // Hit-test é do modelo, não do desenho: janela
+            // saindo no deslize ou minimizando aparece no
+            // plano, mas não recebe clique (ADR 0051).
+            if let Some(window_id) = item.window_id {
+                if !self.window_visible(window_id) {
+                    continue;
+                }
+            }
             let Some(id) = self.surface_ids.get(&item.surface).copied() else {
                 continue;
             };
@@ -1974,6 +2171,10 @@ impl ServerState {
     /// sem spam de `motion` a 60 Hz.
     pub fn sync_focus(&mut self) {
         self.drain_close_requests();
+        // Animações: consome troca de workspace/desminimizar
+        // do modelo (inclusive do shell embutido) e marca o
+        // dano da região animada antes do quadro do tick.
+        self.tick_animations();
         self.refresh_keyboard_focus();
         let (x, y) = self.compositor.borrow().input().pointer();
         let current = self.pointer_focus_surface();
@@ -2202,6 +2403,11 @@ impl ServerState {
             log::warn!("xwayland: mover/redimensionar sem ponteiro no seat");
             return;
         };
+        // Arrastar cancela a animação da janela: o desenho
+        // segue o ponteiro, não a interpolação.
+        if let Some(window_id) = self.x11_windows.get(&window.window_id()).copied() {
+            self.animations.cancel_window(window_id);
+        }
         let start_rect = window.geometry();
         let location = pointer.current_location();
         let focus = pointer.current_focus().map(|surface| (surface, location));
@@ -2316,6 +2522,16 @@ impl CompositorHandler for ServerState {
         match assignment {
             BufferChange::New(buffer) => {
                 self.buffer_surfaces.insert(buffer.clone(), id);
+                // Primeiro buffer de um toplevel = abertura da
+                // janela (animação de abrir — ADR 0051).
+                // Remapa depois de desmapar não reanima: só a
+                // primeira apresentação conta.
+                let first_present = self
+                    .compositor
+                    .borrow()
+                    .surfaces()
+                    .get(id)
+                    .is_some_and(|s| matches!(s.role, SurfaceRole::Toplevel) && !s.ever_presented);
                 // Apresentação real (buffer anexado): marca o
                 // quadro e a hora — é o que o reparo de foco
                 // lê (Ciclo 5c). Não depende do `map()`
@@ -2341,6 +2557,19 @@ impl CompositorHandler for ServerState {
                         self.update_subsurface_position(surface, id);
                         self.position_surface(surface, id);
                         self.damage_surface(id);
+                        if first_present {
+                            if let Some(window_id) = self.window_ids.get(surface).copied() {
+                                if self.window_visible(window_id) {
+                                    if let Some(frame) = self.window_frame(window_id) {
+                                        self.animations.start_open(
+                                            window_id,
+                                            frame,
+                                            Instant::now(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     log::debug!(
                         "commit id={id} papel={role_desc} app={app_desc:?} buffer=novo {width}x{height} mapeou={mapped}"
@@ -2449,6 +2678,10 @@ impl CompositorHandler for ServerState {
     fn destroyed(&mut self, surface: &wl_surface::WlSurface) {
         self.pending_buffers.remove(surface);
         if let Some(window_id) = self.window_ids.get(surface).copied() {
+            // Fantasma de fecho antes de a janela sair do
+            // modelo (ADR 0051; dedupe com o
+            // `toplevel_destroyed` no estado de animações).
+            self.capture_close_ghost(window_id);
             self.damage_window_frame(window_id);
         }
         self.forget_decoration(surface);
@@ -2652,6 +2885,7 @@ impl XdgShellHandler for ServerState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_surface = surface.wl_surface().clone();
         if let Some(window_id) = self.window_ids.get(&wl_surface).copied() {
+            self.capture_close_ghost(window_id);
             self.damage_window_frame(window_id);
         }
         self.forget_decoration(&wl_surface);
@@ -3126,6 +3360,7 @@ impl XwmHandler for ServerState {
         self.remove_x11_popup_surface(window.window_id());
         self.forget_x11(window.window_id());
         if let Some(window_id) = self.x11_windows.remove(&window.window_id()) {
+            self.capture_close_ghost(window_id);
             self.compositor.borrow_mut().close_window(window_id);
             // A janela fechou: nenhuma superfície pode mais
             // apontar para ela no `window_ids` (Fase 17) —
@@ -3144,6 +3379,7 @@ impl XwmHandler for ServerState {
         self.remove_x11_popup_surface(id);
         self.forget_x11(id);
         if let Some(window_id) = self.x11_windows.remove(&id) {
+            self.capture_close_ghost(window_id);
             self.compositor.borrow_mut().close_window(window_id);
             self.window_ids.retain(|_, wid| *wid != window_id);
         }
@@ -3389,6 +3625,10 @@ mod tests {
             output.current_mode = Some(0);
             compositor.borrow_mut().add_output(output);
             let mut state = ServerState::new(&dh, Rc::clone(&compositor));
+            // Os testes de lógica assumem o comportamento
+            // imediato; os de animação ligam explicitamente
+            // (`set_animations_enabled(true)` — ADR 0051).
+            state.animations.set_enabled(false);
             state.sync_outputs();
             let (server_stream, client_stream) = UnixStream::pair().expect("socket");
             dh.insert_client(
