@@ -4757,3 +4757,71 @@ xdg em compositor real, foot com a config instalada,
 troca de usuário (indisponível sem greeter, avisa na
 tela). Sem ISO/release nesta etapa; só fonte/docs no repo
 público.
+
+## Fase 38 — sistema de atualizações (2026-12-20 noite)
+
+Pedido aprovado 20:54 -03; implementa ADR 0047 (35b–35e).
+Pacotes nossos versionados por fase (`polvo-os` metapacote/
+trava, `polvo-os-keyring`, `polvo-os-config`,
+`polvo-desktop 0.1.0+polvo38`, `polvo-aic8800dc-<kernel>`),
+repo apt assinado (suite `polvo`, staging provado; público
+pendente de navegador: criar `polvo-OS-apt`, Pages, secrets —
+403 pelo conector), botão **Atualizar o sistema**
+(PackageKit + plugin-deb, +8,6 MiB medidos; live bloqueado
+com mensagem), pin −1 só `linux-image-amd64`, reparo com
+polkit. Commits `3bbf2c4`/`7b68e40`/`a0c9095`/`8cc860d`.
+Chave pública na ISO, fingerprint
+`39F7 C3FA 5C2A EEA4 5272 8497 6DCF 4068 2A09 AD0F`; privada
+cifrada só local (staging, backup offline pendente do usuário).
+
+**Provado:** sandbox apt (assinatura, transação única, pin,
+prova negativa da trava, BADSIG recusado); VM live Fase 37 +
+pacotes 38 (conjunto registrado, pin segurando mesmo com
+kernel 6.12.122 no security, live sem atualizar, PackageKit
+active, atualização 38→38.1 pela fonte assinada, falha
+meio-configurada + reparo com `apt check` limpo, vermagic/
+firmware). Defeito de keyring 660 achado na VM e corrigido.
+
+**NÃO provado:** ISO Fase 38 instalada no HD/atualização no
+instalado e offline pela tela, repo público no ar, kernel
+novo real (respin futuro), hardware/Wi-Fi/GNOME reais.
+Detalhe: `docs/evidence/fase38/RELATORIO.md`.
+
+### Fechamento da Fase 38 (2026-12-21)
+
+Commit `30744df` corrigiu as duas causas do log (sed sem
+guarda em `sources.list` inexistente; downgrade do desktop
+na etapa binária removendo o metapacote — hook não instala
+`+polvo38` no chroot, metapacote `desktop >= 0.1.0-1`,
+`.deb +polvo38` em `/root/polvo-debs`). Build
+50791271313 verde, release `fase-38` com ISO final
+1.537.474.560 bytes, sha256 `eee262c7…25d2e0` conferido
+(Latest não confirmado: rate limit + aprovação expirada).
+Squashfs e VM provados (greeter, GNOME padrão, sair→greeter,
+Polvo compositor, sair→greeter, Niri ativo sem visual;
+Atualizar no live só mensagem em stdout — sem
+zenity/notify-send na imagem, diálogo não provado).
+Detalhe e capturas: `docs/evidence/fase38/RELATORIO.md` e
+`docs/evidence/fase38/vm-final/`.
+
+### Saída do compositor sem tela preta (2026-12-21, ADR 0055)
+
+Relato dele (13:42): sair do compositor deixa tela preta
+no hardware (Fase 38/Ironlake). Causa no código: `Drop` do
+VT só restaurava `KD_TEXT` se o modo anterior não era
+Graphics (greeter Xorg já deixa `KD_GRAPHICS`); achado na
+VM: na sessão LightDM o compositor nem assumia o VT
+(`/dev/tty8` 0600 EACCES, TakeDevice tty EAGAIN, KDSETMODE
+sem capability EPERM). Correção: encerramento explícito
+logado (autostart→loop/XWayland/libseat→DRM master→
+`KD_TEXT` sempre + volta de VT se trocamos), regra udev
+`70-polvo-vt.rules` (tty video 0660), postinst
+`setcap cap_sys_tty_config+ep`, lançador sem `exec`, botão
+Sair nas Configurações rápidas (não existia). 496 testes
+nas duas toolchains, clippy/fmt limpos. VM (ISO Fase 38 +
+.deb por FAT): QS Sair, Super+Q e Ctrl+Alt+Backspace →
+greeter visível + reentrada; com udev+cap, log
+`KD_TEXT restaurado`. `.deb` pronto em `packaging/build/`
+(10.498.172 bytes, sha256 `e320d1a5…a78`). **Não provado
+no hardware**; sem ISO nova (só compila quando ele
+mandar). Detalhe: `docs/evidence/saida-compositor/RELATORIO.md`.

@@ -1265,13 +1265,16 @@ impl Shell {
         self.dirty.overlay = true;
     }
 
-    /// Logout: pede ao Niri para sair (com a confirmação dele).
-    /// Sem Niri, registra o erro — não encerra nada por conta própria.
+    /// Logout (botão Sair das QS, ADR 0055): pede `Quit` ao
+    /// gestor de janelas — no compositor próprio vai pelo IPC
+    /// (`shutdown_requested` → sequência de encerramento com
+    /// KD_TEXT), no Niri é o `Quit` dele. Sem gestor,
+    /// registra o erro — não encerra nada por conta própria.
     pub fn logout(&mut self) {
         match self.niri.send_action(&Action::Quit {
             skip_confirmation: false,
         }) {
-            Ok(()) => log::info!("logout pedido ao Niri"),
+            Ok(()) => log::info!("logout pedido ao gestor de janelas"),
             Err(e) => {
                 self.quick_status = Some(format!("não foi possível sair ({e})"));
                 self.dirty.overlay = true;

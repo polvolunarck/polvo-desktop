@@ -31,6 +31,14 @@
 //! alimenta — é o que a sessão local prova: um cliente abre
 //! um toplevel no servidor e o shell o vê e age sobre ele.
 //!
+//! Saída (ADR 0055): `LocalSession::shutdown` é a sequência
+//! explícita e logada (autostart → loop/XWayland/libseat →
+//! gráficos/DRM master → `KD_TEXT`/VT anterior), chamada
+//! pelo binário ao parar o loop e pelo `Drop` como rede de
+//! segurança. Antes o encerramento era implícito por ordem
+//! de campos e o VT em modo gráfico do greeter nunca era
+//! restaurado — tela preta ao sair no hardware real.
+//!
 //! Sem GPU, a sessão sobe sem saídas e sem `DrmCompositor` —
 //! o loop, o display e o shell rodam mesmo assim. É a sessão
 //! local sem saída gráfica: nenhum quadro é apresentado (o
@@ -63,7 +71,13 @@ use crate::server::{ServerClientData, ServerState};
 
 /// A sessão local do compositor próprio.
 pub struct LocalSession {
-    event_loop: CompositorLoop<ServerState>,
+    /// O loop (display Wayland, socket, libinput, notifier
+    /// libseat, fonte do XWayland, timers/sinais). `Option`
+    /// para a sequência de encerramento o soltar
+    /// explicitamente, na ordem certa, antes do VT
+    /// (ADR 0055) — em vez de depender da ordem dos campos
+    /// no `Drop`.
+    event_loop: Option<CompositorLoop<ServerState>>,
     state: ServerState,
     socket_name: Option<String>,
     libinput_available: bool,
@@ -79,11 +93,17 @@ pub struct LocalSession {
     /// lançados pela sessão. Compartilhado com o timer do
     /// loop (que recolhe quem morreu) e morto no `Drop`.
     autostart_children: Rc<RefCell<Vec<AutostartChild>>>,
+    /// A sequência de encerramento já rodou (idempotência).
+    shutdown_done: bool,
 }
 
 impl Drop for LocalSession {
     fn drop(&mut self) {
-        autostart::shutdown(&mut self.autostart_children.borrow_mut());
+        // Rede de segurança: a saída normal chama `shutdown`
+        // explicitamente (main.rs); qualquer caminho que
+        // esquecer (erro, retorno cedo) encerra na mesma
+        // ordem aqui — nunca só por ordem de campos.
+        self.shutdown();
     }
 }
 
@@ -222,9 +242,46 @@ impl LocalSession {
                 log::info!("VT assumido em modo gráfico (VT {:?})", handle.vt_number());
                 Some(handle)
             }
-            Err(e) => {
-                log::warn!("VT não assumido ({e}); o DRM pode ficar sem master");
-                None
+            Err(direct_err) => {
+                // Sessão do LightDM: sem tty de controle e
+                // /dev/ttyN sem permissão para o usuário
+                // (EACCES, provado na VM 2026-12-21) — abrir
+                // o VT pela sessão libseat/logind
+                // (TakeDevice), como o DRM. Sem isto, o
+                // KD_TEXT da saída (ADR 0055) nunca rodava
+                // na sessão real.
+                match (&session_pair, crate::vt::vt_number_from_env()) {
+                    (Some((session, _)), Some(n)) => {
+                        let mut session = session.clone();
+                        let path = format!("/dev/tty{n}");
+                        match backend::open_device_via_session(&mut session, &path) {
+                            Ok(fd) => match crate::vt::VtHandle::acquire_from_fd(fd) {
+                                Ok(handle) => {
+                                    log::info!(
+                                        "VT assumido em modo gráfico via sessão (VT {n}; direto falhou: {direct_err})"
+                                    );
+                                    Some(handle)
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "VT não assumido via sessão ({e}; direto: {direct_err}); o DRM pode ficar sem master"
+                                    );
+                                    None
+                                }
+                            },
+                            Err(e) => {
+                                log::warn!(
+                                    "VT não assumido ({e}; direto: {direct_err}); o DRM pode ficar sem master"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        log::warn!("VT não assumido ({direct_err}); o DRM pode ficar sem master");
+                        None
+                    }
+                }
             }
         };
         let vt_acquired = vt_handle.is_some();
@@ -440,7 +497,7 @@ impl LocalSession {
         })?;
 
         Ok(Self {
-            event_loop,
+            event_loop: Some(event_loop),
             state,
             socket_name,
             libinput_available,
@@ -450,6 +507,7 @@ impl LocalSession {
             vt_handle,
             vt_acquired,
             autostart_children,
+            shutdown_done: false,
         })
     }
 
@@ -587,7 +645,11 @@ impl LocalSession {
     /// Despacha os eventos prontos uma vez, esperando no máximo
     /// `timeout`. É o passo do `run`; os testes o usam direto.
     pub fn dispatch(&mut self, timeout: Duration) -> Result<()> {
-        self.event_loop.dispatch(timeout, &mut self.state)?;
+        let event_loop = self
+            .event_loop
+            .as_mut()
+            .ok_or_else(|| Error::Compositor("loop já encerrado".to_string()))?;
+        event_loop.dispatch(timeout, &mut self.state)?;
         self.dispatches += 1;
         Ok(())
     }
@@ -595,7 +657,50 @@ impl LocalSession {
     /// Roda o loop até o `LoopSignal` parar (SIGINT/SIGTERM).
     /// Com `timeout = None`, cada `dispatch` espera sem limite.
     pub fn run(&mut self, timeout: Option<Duration>) -> Result<()> {
-        self.event_loop.run(timeout, &mut self.state, |_| {})
+        let event_loop = self
+            .event_loop
+            .as_mut()
+            .ok_or_else(|| Error::Compositor("loop já encerrado".to_string()))?;
+        event_loop.run(timeout, &mut self.state, |_| {})
+    }
+
+    /// Sequência de encerramento explícita e logada
+    /// (ADR 0055 — sair deixava tela preta no hardware real).
+    /// Chamada pelo binário quando o loop para (qualquer
+    /// caminho de saída: Configurações rápidas → Sair via
+    /// IPC Quit, Super+Q, Ctrl+Alt+Backspace, SIGINT/SIGTERM)
+    /// e pelo `Drop` como rede de segurança. Ordem:
+    ///
+    /// 1. filhos do autostart mortos e recolhidos;
+    /// 2. loop solto (display Wayland e clientes
+    ///    desconectados, fonte do XWayland — o processo
+    ///    XWayland morre com ela —, libinput e notifier
+    ///    libseat, que devolve os dispositivos ao
+    ///    logind/seatd);
+    /// 3. gráficos do servidor soltos (`X11Wm`,
+    ///    `DrmCompositor`/DRM master, EGL);
+    /// 4. VT restaurado (`KD_TEXT` sempre + volta ao VT
+    ///    anterior se fomos nós que trocamos).
+    ///
+    /// Idempotente: a segunda chamada não faz nada.
+    pub fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        log::info!("encerramento: início da sequência de saída da sessão");
+        let children = autostart::shutdown(&mut self.autostart_children.borrow_mut());
+        log::info!("encerramento: filhos do autostart encerrados ({children})");
+        if self.event_loop.take().is_some() {
+            log::info!("encerramento: loop solto (display/clientes, XWayland, libinput, libseat)");
+        }
+        self.state.shutdown_graphics();
+        match self.vt_handle.as_mut() {
+            Some(vt) => vt.release(),
+            None => log::info!("encerramento: sem VT assumido; nada a restaurar"),
+        }
+        self.vt_acquired = false;
+        log::info!("encerramento: sequência de saída concluída");
     }
 
     /// Tenta lançar o XWayland sobre o display servidor e o
@@ -609,7 +714,11 @@ impl LocalSession {
             .xwayland_state_mut()
             .spawn(&display_handle)
             .map_err(|e| Error::Compositor(format!("XWayland: {e}")))?;
-        let handle = self.event_loop.handle();
+        let handle = self
+            .event_loop
+            .as_ref()
+            .ok_or_else(|| Error::Compositor("loop já encerrado".to_string()))?
+            .handle();
         let handle_clone = handle.clone();
         handle
             .insert_source(
@@ -888,6 +997,24 @@ mod tests {
         let session = LocalSession::new().unwrap();
         assert!(!session.vt_acquired());
         assert_eq!(session.vt_number(), None);
+    }
+
+    /// ADR 0055: a sequência de encerramento é explícita e
+    /// idempotente — depois dela o loop não despacha mais
+    /// (erro limpo, sem pânico) e uma segunda chamada não
+    /// faz nada. Sem GPU/VT neste host, o que se prova é a
+    /// máquina da sequência, não o KD_TEXT real (VM/hardware).
+    #[test]
+    fn shutdown_is_explicit_and_idempotent() {
+        let mut session = LocalSession::new().unwrap();
+        assert!(session.dispatch(Duration::from_millis(1)).is_ok());
+        session.shutdown();
+        assert!(session.dispatch(Duration::from_millis(1)).is_err());
+        assert!(session.run(Some(Duration::from_millis(1))).is_err());
+        assert!(!session.vt_acquired());
+        assert_eq!(session.output_compositor_count(), 0);
+        assert!(!session.state().graphics_available());
+        session.shutdown();
     }
 
     /// Sem XWayland neste host, o spawn falha limpo e a

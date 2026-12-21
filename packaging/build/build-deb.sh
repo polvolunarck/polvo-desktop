@@ -35,6 +35,7 @@ mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" \
     "$STAGE/etc/pam.d" \
     "$STAGE/usr/share/polvo-desktop" \
     "$STAGE/usr/share/wayland-sessions" \
+    "$STAGE/usr/lib/udev/rules.d" \
     "$STAGE/usr/share/doc/polvo-desktop"
 
 # Binários (755 explícito — lição do build #75).
@@ -55,6 +56,10 @@ install -m 644 "$ROOT/packaging/session/polvo-compositor.desktop" "$STAGE/usr/sh
 # Serviço PAM da tela de bloqueio (ADR 0052) — sem ele o
 # compositor cai para o serviço "login".
 install -m 644 "$ROOT/packaging/pam.d/polvo-compositor" "$STAGE/etc/pam.d/polvo-compositor"
+
+# Regra udev do VT da sessão (ADR 0055): sem ela o compositor
+# não abre /dev/ttyN na sessão do LightDM e não repõe KD_TEXT.
+install -m 644 "$ROOT/packaging/udev/70-polvo-vt.rules" "$STAGE/usr/lib/udev/rules.d/70-polvo-vt.rules"
 
 # Docs do pacote (644) + licenças das fontes embutidas (OFL).
 install -m 644 "$ROOT/assets/fonts/LICENSE-OFL.txt" "$STAGE/usr/share/doc/polvo-desktop/LICENSE-OFL.txt"
@@ -86,6 +91,8 @@ INSTALLED_SIZE=$(du -s --apparent-size -k "$STAGE" | cut -f1)
 # repo); o dpkg-deb exige DEBIAN com permissão entre 0755 e 0775.
 find "$STAGE" -type d -exec chmod 755 {} +
 chmod 644 "$STAGE/DEBIAN/control"
+# postinst: setcap cap_sys_tty_config no compositor (ADR 0055).
+install -m 755 "$ROOT/packaging/debian/postinst" "$STAGE/DEBIAN/postinst"
 
 dpkg-deb --build "$STAGE" "$DEB"
 rm -rf "$STAGE"

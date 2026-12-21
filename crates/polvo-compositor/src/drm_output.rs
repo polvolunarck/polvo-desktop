@@ -346,7 +346,7 @@ impl OutputCompositor {
 
     /// Tenta criar o `DrmCompositor` real com o dispositivo
     /// aberto pela sessão libseat (`TakeDevice` — ver
-    /// `backend::open_drm_via_session`), em vez de abrir
+    /// `backend::open_device_via_session`), em vez de abrir
     /// `/dev/dri/card*` diretamente. É o caminho da Fase 15
     /// (ADR 0028): o seatd/logind abre o nó para a sessão
     /// ativa. Sem sessão, sem dispositivo ou sem master, o
@@ -366,7 +366,7 @@ impl OutputCompositor {
         };
         let device_path = device_path.clone();
         let output = output.clone();
-        let fd = match crate::backend::open_drm_via_session(session, &device_path) {
+        let fd = match crate::backend::open_device_via_session(session, &device_path) {
             Ok(fd) => fd,
             Err(e) => {
                 let reason = e.to_string();

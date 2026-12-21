@@ -1,0 +1,13 @@
+# Polvo Desktop (ADR 0055): o compositor precisa abrir o VT da
+# sessão (/dev/ttyN) para pôr KD_GRAPHICS e, ao sair, repor
+# KD_TEXT — sem isso o VT fica em modo gráfico com o último
+# quadro/preto e o greeter pode não retomar (tela preta ao sair
+# no hardware real, 2026-12-21).
+# Na sessão Wayland do LightDM, /dev/ttyN é root:tty 0600 sem
+# ACL para o usuário e o logind recusa TakeDevice de tty
+# (EAGAIN) — provado na VM. Grupo video (o usuário da sessão
+# já pertence a ele para o DRM) com 0660 destrava a abertura
+# direta. Tradeoff: quem está em video pode fazer ioctls KD
+# nos VTs; aceitável na distro de um usuário, é o mesmo grupo
+# que já tem acesso ao DRM.
+KERNEL=="tty[0-9]*", GROUP="video", MODE="0660"

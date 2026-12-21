@@ -7,23 +7,25 @@
 # compositor próprio do Polvo Desktop em modo de sessão local
 # (`--local-session`). Fase 28: o próprio compositor exporta
 # WAYLAND_DISPLAY, lança o autostart (polvo-shell + foot) e
-# encerra com erro se nenhuma saída gráfica estiver ativa —
-# este lançador continua só fazendo exec do compositor.
+# encerra com erro se nenhuma saída gráfica estiver ativa.
+#
+# Saída sem tela preta (2026-12-21, ADR 0055): sair do
+# compositor deixava tela preta no hardware real — o VT
+# ficava em modo gráfico (KD_GRAPHICS, herdado do greeter
+# Xorg) e o greeter não retomava. A correção principal é do
+# compositor (sequência de encerramento explícita: filhos/
+# XWayland, gráficos/DRM master, KD_TEXT sempre, volta ao VT
+# anterior se ele trocou). Este lançador é a rede de
+# segurança para o caso de o compositor morrer sem encerrar
+# (crash/OOM/SIGKILL): por isso NÃO faz `exec` — espera o
+# compositor, repõe KD_TEXT no tty da sessão (best-effort,
+# idempotente se o compositor já repôs) e só então sai com o
+# código dele, para o gerenciador de login retomar o greeter
+# num VT em modo texto.
 #
 # EXPERIMENTAL (Fase 12): é preparação — a sessão aparece no
-# seletor de sessão do login, mas NÃO é o padrão (o padrão
-# continua "Polvo Desktop", o Niri com o shell próprio) e não
+# seletor de sessão do login, mas NÃO é o padrão e não
 # remove nenhuma sessão existente (Polvo Desktop, Niri, GNOME).
-# A ativação no alvo (ISO/hardware real) é decisão futura: sem
-# GPU provada, o compositor próprio ainda não apresentou nenhum
-# quadro real (ver docs/decisions/0023-sessao-xwayland-lightdm-fase12.md
-# e docs/STATUS.md, seção Fase 12).
-#
-# `exec`: o processo da sessão passa a ser o compositor; o
-# gerenciador de login acompanha o fim da sessão pelo fim deste
-# processo.
-
-set -e
 
 BIN="/usr/bin/polvo-compositor"
 
@@ -32,5 +34,44 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
-# `exec`: o processo da sessão passa a ser o compositor.
-exec "$BIN" --local-session
+"$BIN" --local-session &
+child=$!
+
+# Sinais do gerenciador de login vão para o compositor (ele
+# para o loop e encerra limpo); sem isto, o lançador morreria
+# e o compositor ficaria órfão segurando o VT/DRM.
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+
+rc=0
+while :; do
+    wait "$child"
+    rc=$?
+    # wait interrompido por sinal (rc > 128) com o filho ainda
+    # vivo: continua esperando o encerramento dele.
+    kill -0 "$child" 2>/dev/null || break
+done
+trap - TERM INT HUP
+
+# Rede de segurança KD_TEXT (ioctl KDSETMODE=0x4B3A, modo
+# texto=0) no tty de controle da sessão. Best-effort: sem
+# python3 ou sem tty, regista e segue — nunca impede a
+# volta ao greeter.
+if command -v python3 >/dev/null 2>&1; then
+    python3 - <<'PYEOF2' || echo "polvo-compositor-session: aviso: KD_TEXT não reposto pelo lançador" >&2
+import fcntl, os, sys
+try:
+    fd = os.open("/dev/tty", os.O_RDWR)
+except OSError as e:
+    print(f"polvo-compositor-session: sem /dev/tty ({e})", file=sys.stderr)
+    sys.exit(1)
+try:
+    fcntl.ioctl(fd, 0x4B3A, 0)  # KDSETMODE, KD_TEXT
+    print("polvo-compositor-session: KD_TEXT reposto (rede de segurança)", file=sys.stderr)
+finally:
+    os.close(fd)
+PYEOF2
+else
+    echo "polvo-compositor-session: aviso: sem python3; KD_TEXT só pelo compositor" >&2
+fi
+
+exit "$rc"

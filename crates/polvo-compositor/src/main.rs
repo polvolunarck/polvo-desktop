@@ -165,6 +165,10 @@ fn run_local_session() -> ExitCode {
             session.output_compositor_count()
         );
         log::error!("sessão encerrada: nenhuma saída gráfica ativa");
+        // Mesmo sem saída ativa, o VT pode ter sido assumido:
+        // restaurar KD_TEXT explicitamente antes de voltar
+        // ao greeter (ADR 0055).
+        session.shutdown();
         return ExitCode::from(1);
     }
     match session.state().frame_stats_path() {
@@ -196,6 +200,7 @@ fn run_local_session() -> ExitCode {
         }
         Err(e) => {
             eprintln!("polvo-compositor: shell não subiu ({e})");
+            session.shutdown();
             return ExitCode::from(1);
         }
     }
@@ -214,7 +219,15 @@ fn run_local_session() -> ExitCode {
     println!(
         "polvo-compositor: rodando (Super+Q ou Ctrl+Alt+Backspace para sair; SIGINT/SIGTERM também; Super+L trava a tela)..."
     );
-    match session.run(None) {
+    // Qualquer caminho de saída (Sair nas Configurações
+    // rápidas, Super+Q, Ctrl+Alt+Backspace, SIGINT/SIGTERM)
+    // para o loop e cai aqui: a sequência de encerramento
+    // explícita (ADR 0055) solta filhos/XWayland, gráficos/
+    // DRM master e restaura o VT (KD_TEXT sempre) ANTES de
+    // o processo sair e o greeter retomar.
+    let run_result = session.run(None);
+    session.shutdown();
+    match run_result {
         Ok(()) => {
             println!("polvo-compositor: sessão encerrada");
             println!(

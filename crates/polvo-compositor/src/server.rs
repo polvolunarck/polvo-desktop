@@ -1217,7 +1217,7 @@ impl ServerState {
             log::info!("sem dispositivo DRM; sessão sem saída gráfica");
             return Vec::new();
         };
-        let fd = match backend::open_drm_via_session(session, &path) {
+        let fd = match backend::open_device_via_session(session, &path) {
             Ok(fd) => fd,
             Err(e) => {
                 log::warn!("DRM via sessão indisponível em {path} ({e}); sessão sem saída gráfica");
@@ -2531,8 +2531,42 @@ impl ServerState {
             }
             log::info!("sessão retomada (dano total forçado)");
         } else {
-            log::info!("sessão pausada (quadros suspensos)");
+            // PauseSession (troca de VT): só suspendemos os
+            // quadros aqui. Quem revoga/pausa os dispositivos
+            // (DRM master incluído) é o libseat/logind por
+            // baixo do Smithay — não soltamos os compositores
+            // porque a retomada precisa deles (ADR 0055).
+            log::info!("sessão pausada (quadros suspensos; dispositivos com o libseat/logind)");
         }
+    }
+
+    /// Encerramento explícito da parte gráfica/X11 do
+    /// servidor (ADR 0055), na sequência de saída da sessão:
+    /// depois de parar o loop e matar os filhos do autostart,
+    /// antes de restaurar o VT (`KD_TEXT`). Solta, nesta
+    /// ordem e com log: os `X11Wm` (a ligação de gestão ao
+    /// XWayland; o processo XWayland em si morre com a fonte
+    /// dele no loop, que a sessão solta antes disto — ele é
+    /// cliente Wayland rootless, não detém DRM master), os
+    /// `DrmCompositor` por saída (planos/CRTC e o fd DRM —
+    /// é aqui que o master sai das nossas mãos) e o backend
+    /// EGL/GLES. Apps do usuário não são filhos nossos e não
+    /// detêm master: perdem o socket Wayland quando o display
+    /// cai e o logind recolhe o cgroup da sessão. Idempotente.
+    pub fn shutdown_graphics(&mut self) {
+        self.session_active = false;
+        let xwms = self.xwms.len();
+        self.xwms.clear();
+        self.x11_pending.clear();
+        self.x11_windows.clear();
+        self.x11_popup_surfaces.clear();
+        log::info!("encerramento: X11Wm soltos ({xwms})");
+        let compositors = self.output_compositors.len();
+        self.output_compositors.clear();
+        log::info!("encerramento: DrmCompositor soltos ({compositors}); DRM master libertado");
+        let had_egl = self.graphics.take().is_some();
+        log::info!("encerramento: backend EGL/GLES solto ({had_egl})");
+        self.flush_clients();
     }
 
     /// A seleção corrente, se algum cliente a definiu.

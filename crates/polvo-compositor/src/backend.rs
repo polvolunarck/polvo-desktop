@@ -208,7 +208,7 @@ pub fn open_gbm(path: &str) -> Result<smithay::backend::allocator::gbm::GbmAlloc
 }
 
 /// Abre o GBM a partir de um fd já aberto (o da sessão, via
-/// `open_drm_via_session`, ou o direto). Núcleo de `open_gbm`.
+/// `open_device_via_session`, ou o direto). Núcleo de `open_gbm`.
 pub fn open_gbm_from_fd(
     fd: OwnedFd,
 ) -> Result<smithay::backend::allocator::gbm::GbmAllocator<File>> {
@@ -221,13 +221,14 @@ pub fn open_gbm_from_fd(
     ))
 }
 
-/// Abre um dispositivo DRM pela sessão libseat (`TakeDevice` —
+/// Abre um dispositivo pela sessão libseat (`TakeDevice` —
+/// DRM `/dev/dri/card*` ou o VT `/dev/ttyN` da sessão —
 /// o `Session::open` do Smithay, o mesmo que o anvil usa): é o
 /// seatd/logind quem abre o `/dev/dri/card*` para a sessão
 /// ativa, com as permissões certas, em vez de abrir o nó
 /// diretamente. Sem sessão ativa, o seat nega e o erro é
 /// limpo. (Fase 15, ADR 0028.)
-pub fn open_drm_via_session(session: &mut LibSeatSession, path: &str) -> Result<OwnedFd> {
+pub fn open_device_via_session(session: &mut LibSeatSession, path: &str) -> Result<OwnedFd> {
     use smithay::reexports::rustix::fs::OFlags;
     session
         .open(std::path::Path::new(path), OFlags::RDWR)

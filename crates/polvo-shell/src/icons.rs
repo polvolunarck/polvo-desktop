@@ -39,6 +39,8 @@ pub enum Glyph {
     /// Cantos de captura de tela.
     Capture,
     Lock,
+    /// Sair da sessão (seta para fora da caixa).
+    Logout,
     Power,
     Sun,
     ChevronLeft,
@@ -466,6 +468,15 @@ fn glyph_alpha(glyph: Glyph, x: f32, y: f32, hw: f32, aa: f32) -> f32 {
                 aa,
             ));
             add(stroke(dist_circle(x, y, 0.5, 0.46, 0.17), hw, aa));
+        }
+        Glyph::Logout => {
+            // Caixa aberta à direita + seta saindo.
+            add(stroke(dist_segment(x, y, 0.62, 0.16, 0.24, 0.16), hw, aa));
+            add(stroke(dist_segment(x, y, 0.24, 0.16, 0.24, 0.84), hw, aa));
+            add(stroke(dist_segment(x, y, 0.24, 0.84, 0.62, 0.84), hw, aa));
+            add(stroke(dist_segment(x, y, 0.42, 0.5, 0.86, 0.5), hw, aa));
+            add(stroke(dist_segment(x, y, 0.68, 0.32, 0.86, 0.5), hw, aa));
+            add(stroke(dist_segment(x, y, 0.68, 0.68, 0.86, 0.5), hw, aa));
         }
         Glyph::Power => {
             add(stroke(dist_segment(x, y, 0.5, 0.12, 0.5, 0.5), hw, aa));

@@ -1,7 +1,7 @@
 //! Configurações rápidas (mockup QuickSettings, etapa
 //! visual 2): popup de 380 px à direita (margem 8, topo 40,
-//! raio 20), pílula de bateria + 4 botões circulares
-//! (captura, configurações, bloquear, desligar), sliders de
+//! raio 20), pílula de bateria + 5 botões circulares
+//! (captura, configurações, bloquear, sair, desligar), sliders de
 //! volume/brilho e grade 2×3 de tiles (Wi-Fi, Bluetooth,
 //! Energia, Não perturbe, Tema escuro, Modo avião).
 //!
@@ -254,8 +254,10 @@ pub fn popup_height(has_status: bool) -> u32 {
 pub struct QuickLayout {
     pub popup: Rect,
     pub battery_pill: Rect,
-    /// Captura, configurações, bloquear, desligar.
-    pub header_buttons: [Rect; 4],
+    /// Captura, configurações, bloquear, sair, desligar.
+    /// (Sair faltava no visual 2 — ADR 0055: sem botão de
+    /// logout, o caminho de saída pelas QS não existia.)
+    pub header_buttons: [Rect; 5],
     pub volume_slider: Rect,
     pub brightness_slider: Rect,
     pub tiles: Vec<Rect>,
@@ -268,9 +270,9 @@ pub fn layout(width: u32, has_status: bool) -> QuickLayout {
     let inner_w = popup.width as i32 - pad * 2;
     let header_y = popup.y + pad;
     let btn = metrics::CIRCULAR_BUTTON as i32;
-    let buttons_w = 4 * btn + 3 * 8;
+    let buttons_w = 5 * btn + 4 * 8;
     let battery_pill = Rect::new(inner_x, header_y, 92, metrics::CIRCULAR_BUTTON);
-    let mut header_buttons = [Rect::new(0, 0, 0, 0); 4];
+    let mut header_buttons = [Rect::new(0, 0, 0, 0); 5];
     for (i, slot) in header_buttons.iter_mut().enumerate() {
         *slot = Rect::new(
             popup.x + popup.width as i32 - pad - buttons_w + i as i32 * (btn + 8),
@@ -320,6 +322,7 @@ pub fn hit_test(
         QuickAction::Screenshot,
         QuickAction::OpenSettings,
         QuickAction::Lock,
+        QuickAction::Logout,
         QuickAction::PowerOff,
     ];
     for (rect, action) in l.header_buttons.iter().zip(header_actions.iter()) {
@@ -388,11 +391,13 @@ pub fn scene(
         TextStyle::new(metrics::FONT_LABEL, theme.card_text).weight(FontWeight::Medium),
         None,
     );
-    for (rect, glyph) in
-        l.header_buttons
-            .iter()
-            .zip([Glyph::Capture, Glyph::Settings, Glyph::Lock, Glyph::Power])
-    {
+    for (rect, glyph) in l.header_buttons.iter().zip([
+        Glyph::Capture,
+        Glyph::Settings,
+        Glyph::Lock,
+        Glyph::Logout,
+        Glyph::Power,
+    ]) {
         widgets::circular_button(&mut scene, glyphs, theme, *rect, glyph);
     }
     widgets::slider(
@@ -584,6 +589,26 @@ mod tests {
         assert_eq!(
             hit_test(&tiles, (None, None), lock.x + 5, lock.y + 5, 1280, false),
             Some(QuickAction::Lock)
+        );
+        // Sair (ADR 0055): o 4.º circular é Logout, o 5.º
+        // continua Desligar — sem este botão não havia saída
+        // pelas configurações rápidas no visual 2.
+        let logout = l.header_buttons[3];
+        assert_eq!(
+            hit_test(
+                &tiles,
+                (None, None),
+                logout.x + 5,
+                logout.y + 5,
+                1280,
+                false
+            ),
+            Some(QuickAction::Logout)
+        );
+        let power = l.header_buttons[4];
+        assert_eq!(
+            hit_test(&tiles, (None, None), power.x + 5, power.y + 5, 1280, false),
+            Some(QuickAction::PowerOff)
         );
         assert_eq!(hit_test(&tiles, (None, None), 10, 10, 1280, false), None);
     }

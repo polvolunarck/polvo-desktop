@@ -175,13 +175,21 @@ pub fn reap(children: &mut Vec<AutostartChild>) {
 }
 
 /// Mata e recolhe os filhos restantes (fim da sessão: sem
-/// órfãos segurando o socket).
-pub fn shutdown(children: &mut Vec<AutostartChild>) {
+/// órfãos segurando o socket). Devolve quantos eram, para o
+/// log da sequência de encerramento (ADR 0055).
+pub fn shutdown(children: &mut Vec<AutostartChild>) -> usize {
+    let count = children.len();
     for child in children.iter_mut() {
+        log::info!(
+            "encerramento: autostart {} (pid {}) morto",
+            child.name,
+            child.child.id()
+        );
         let _ = child.child.kill();
         let _ = child.child.wait();
     }
     children.clear();
+    count
 }
 
 #[cfg(test)]

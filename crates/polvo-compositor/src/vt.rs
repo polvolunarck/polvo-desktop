@@ -18,7 +18,7 @@
 //! (`ioctl(tty, KDSETMODE, KD_GRAPHICS)` no tty da sessão, e
 //! `KD_TEXT` de volta ao sair). O anvil (referência) abre os
 //! dispositivos pela sessão (`Session::open`, o `TakeDevice` —
-//! ver `backend::open_drm_via_session`) e deixa a troca de VT
+//! ver `backend::open_device_via_session`) e deixa a troca de VT
 //! com o seat; o `KD_GRAPHICS` aqui é o complemento que falta
 //! para o fbcon soltar o master.
 //!
@@ -28,8 +28,21 @@
 //! sessão, `acquire` falha limpo e a sessão segue sem VT (o
 //! DRM pode então ficar sem master — registrado, não escondido).
 //!
-//! O `VtHandle` guarda o modo anterior e o restaura (`KD_TEXT`)
-//! no `Drop`, para o console voltar ao sair da sessão.
+//! Saída da sessão (correção 2026-12-21, ADR 0055): sair do
+//! compositor deixava tela preta no hardware real. A causa
+//! mais provável estava aqui: o `Drop` só restaurava o modo
+//! anterior quando ele NÃO era gráfico — mas o greeter Xorg
+//! do LightDM já deixa o VT em `KD_GRAPHICS`, então ao sair
+//! nada restaurava `KD_TEXT` e o VT ficava em modo gráfico
+//! com o último quadro (preto), sem o greeter retomar. Na VM
+//! (virtio-gpu) o greeter retomava mesmo assim, o que
+//! escondia o defeito. Agora a restauração é explícita
+//! (`VtHandle::release`, chamada na sequência de
+//! encerramento da sessão, depois de soltar o DRM): sempre
+//! `KD_TEXT` ao sair — quem entrar depois (greeter Xorg ou
+//! outra sessão) põe o modo gráfico dele — e volta ao VT
+//! anterior só quando fomos nós que ativamos o nosso VT.
+//! O `Drop` continua como rede de segurança (idempotente).
 
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
@@ -135,6 +148,56 @@ fn vt_activate(tty: &File, vt: i32) -> Result<()> {
     Ok(())
 }
 
+/// Ativa o VT dado SEM esperar (`VT_ACTIVATE` só). Na saída
+/// da sessão não se espera: se o VT de destino estiver em
+/// modo `VT_PROCESS` e o dono não confirmar (ex.: o Xorg do
+/// greeter morreu), o `VT_WAITACTIVE` bloquearia o logout
+/// para sempre — tela preta pior que a que se corrige.
+fn vt_activate_no_wait(tty: &File, vt: i32) -> Result<()> {
+    // SAFETY: o ioctl recebe o número do VT por valor.
+    let rc = unsafe { libc::ioctl(tty.as_raw_fd(), VT_ACTIVATE, vt) };
+    if rc != 0 {
+        return Err(Error::Compositor(format!(
+            "VT_ACTIVATE({vt}): {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+/// Plano de restauração do VT ao sair da sessão (puro, para
+/// testes — ADR 0055).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VtRestorePlan {
+    /// Pôr o VT em `KD_TEXT`. Sempre `true` quando assumimos
+    /// o VT, mesmo se o modo anterior já era gráfico (o
+    /// greeter Xorg deixa `KD_GRAPHICS`; não restaurar era a
+    /// causa provável da tela preta ao sair no hardware).
+    pub set_text: bool,
+    /// VT para o qual voltar, quando fomos nós que ativamos
+    /// o nosso VT e o anterior era outro.
+    pub switch_back_to: Option<i32>,
+}
+
+/// Decide a restauração a partir do que a assunção fez.
+/// `previous_mode` entra só para o registo/teste: ele NÃO
+/// desliga o `KD_TEXT` (era esse o defeito).
+pub fn restore_plan(
+    _previous_mode: VtMode,
+    previous_active_vt: Option<i32>,
+    our_vt: Option<i32>,
+    switched_to_ours: bool,
+) -> VtRestorePlan {
+    let switch_back_to = match (switched_to_ours, previous_active_vt, our_vt) {
+        (true, Some(previous), Some(ours)) if previous != ours => Some(previous),
+        _ => None,
+    };
+    VtRestorePlan {
+        set_text: true,
+        switch_back_to,
+    }
+}
+
 /// Modo corrente do VT (`KDGETMODE`) no tty dado.
 fn vt_mode(tty: &File) -> Result<VtMode> {
     let mut raw: libc::c_int = -1;
@@ -166,12 +229,22 @@ fn vt_set_mode(tty: &File, mode: VtMode) -> Result<()> {
 
 /// O VT da sessão, assumido em modo gráfico.
 ///
-/// O handle vive enquanto a sessão vive: ao ser solto, o modo
-/// anterior é restaurado (`KD_TEXT`), para o console voltar.
+/// O handle vive enquanto a sessão vive. A saída é explícita
+/// (`release`, na sequência de encerramento, depois de
+/// soltar os gráficos/DRM master): `KD_TEXT` sempre + volta
+/// ao VT anterior se fomos nós que trocamos. O `Drop` chama
+/// o mesmo `release` como rede de segurança (idempotente).
 pub struct VtHandle {
     tty: File,
     vt: Option<i32>,
     previous_mode: VtMode,
+    /// VT ativo antes de assumirmos, quando lido.
+    previous_active_vt: Option<i32>,
+    /// Fomos nós que ativamos o nosso VT (ele não era o
+    /// ativo)? Só então a saída troca de volta.
+    switched_to_ours: bool,
+    /// `release` já rodou (idempotência do Drop).
+    released: bool,
 }
 
 impl VtHandle {
@@ -208,19 +281,36 @@ impl VtHandle {
         Self::acquire_with(tty)
     }
 
+    /// Assume o VT a partir de um fd já aberto pela sessão
+    /// libseat/logind (`TakeDevice` de `/dev/tty{VTNR}`).
+    /// É o caminho da sessão do LightDM: o processo não tem
+    /// tty de controle e `/dev/ttyN` é `root:tty 0600` sem
+    /// ACL para o usuário — abrir direto falha com EACCES
+    /// (provado na VM 2026-12-21: "VT assumido: não", e a
+    /// restauração de KD_TEXT nunca rodava na sessão real).
+    /// Quem abre pela sessão é o logind, como no DRM.
+    pub fn acquire_from_fd(fd: std::os::unix::io::OwnedFd) -> Result<Self> {
+        Self::acquire_with(File::from(fd))
+    }
+
     /// Assume o VT no tty dado: ativa o nosso VT (se o número
     /// é conhecido e ele não é o ativo) e põe o modo gráfico,
     /// conferindo depois. O modo anterior é guardado para o
     /// `Drop`.
     fn acquire_with(tty: File) -> Result<Self> {
         let vt = vt_number_from_env();
+        let mut previous_active_vt = None;
+        let mut switched_to_ours = false;
         if let Some(n) = vt {
             match vt_active(&tty) {
-                Ok(active) if active != n => {
-                    log::info!("VT: ativando o VT {n} (ativo: {active})");
-                    vt_activate(&tty, n)?;
+                Ok(active) => {
+                    previous_active_vt = Some(active);
+                    if active != n {
+                        log::info!("VT: ativando o VT {n} (ativo: {active})");
+                        vt_activate(&tty, n)?;
+                        switched_to_ours = true;
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => {
                     log::debug!("VT: sem leitura do VT ativo ({e}); sem troca de VT");
                 }
@@ -228,16 +318,47 @@ impl VtHandle {
         } else {
             log::debug!("VT: sem XDG_VTNR; sem troca de VT, só o modo gráfico");
         }
-        let previous_mode = vt_mode(&tty)?;
+        // Daqui em diante, uma falha NÃO pode deixar o VT
+        // trocado/gráfico sem dono: desfaz o que já foi feito
+        // (KD_TEXT + volta ao VT anterior) antes de propagar.
+        let undo = |tty: &File| {
+            let _ = vt_set_mode(tty, VtMode::Text);
+            if switched_to_ours {
+                if let Some(previous) = previous_active_vt {
+                    let _ = vt_activate_no_wait(tty, previous);
+                }
+            }
+        };
+        let previous_mode = match vt_mode(&tty) {
+            Ok(mode) => mode,
+            Err(e) => {
+                undo(&tty);
+                return Err(e);
+            }
+        };
         if previous_mode != VtMode::Graphics {
             log::info!("VT: modo anterior {previous_mode:?} → gráfico");
-            vt_set_mode(&tty, VtMode::Graphics)?;
+            if let Err(e) = vt_set_mode(&tty, VtMode::Graphics) {
+                undo(&tty);
+                return Err(e);
+            }
+        } else {
+            log::info!(
+                "VT: modo anterior já era gráfico (greeter Xorg?); a saída restaura KD_TEXT mesmo assim"
+            );
         }
-        let now = vt_mode(&tty)?;
-        if now != VtMode::Graphics {
-            return Err(Error::Compositor(format!(
-                "VT continua em modo {now:?} após KD_GRAPHICS"
-            )));
+        match vt_mode(&tty) {
+            Ok(VtMode::Graphics) => {}
+            Ok(now) => {
+                undo(&tty);
+                return Err(Error::Compositor(format!(
+                    "VT continua em modo {now:?} após KD_GRAPHICS"
+                )));
+            }
+            Err(e) => {
+                undo(&tty);
+                return Err(e);
+            }
         }
         match vt {
             Some(n) => log::info!("VT: modo gráfico assumido no VT {n}"),
@@ -247,6 +368,9 @@ impl VtHandle {
             tty,
             vt,
             previous_mode,
+            previous_active_vt,
+            switched_to_ours,
+            released: false,
         })
     }
 
@@ -255,24 +379,78 @@ impl VtHandle {
         self.vt
     }
 
-    /// Modo do VT antes da assunção (restaurado no `Drop`).
+    /// Modo do VT antes da assunção (só registo: a saída
+    /// restaura `KD_TEXT` mesmo se ele já era gráfico).
     pub fn previous_mode(&self) -> VtMode {
         self.previous_mode
+    }
+
+    /// VT ativo antes de assumirmos, quando lido.
+    pub fn previous_active_vt(&self) -> Option<i32> {
+        self.previous_active_vt
+    }
+
+    /// Fomos nós que ativamos o nosso VT?
+    pub fn switched_to_ours(&self) -> bool {
+        self.switched_to_ours
+    }
+
+    /// O plano de restauração deste handle (puro).
+    pub fn restore_plan(&self) -> VtRestorePlan {
+        restore_plan(
+            self.previous_mode,
+            self.previous_active_vt,
+            self.vt,
+            self.switched_to_ours,
+        )
+    }
+
+    /// Restauração explícita e logada do VT (ADR 0055),
+    /// chamada na sequência de encerramento DEPOIS de soltar
+    /// os gráficos/DRM master: `KD_TEXT` sempre (mesmo se o
+    /// modo anterior era gráfico — o greeter Xorg põe o modo
+    /// dele ao retomar; ficar em gráfico com o último quadro
+    /// era a tela preta) e volta ao VT anterior só se fomos
+    /// nós que ativamos o nosso. Idempotente; best-effort
+    /// (um erro aqui não pode travar a saída, mas fica no
+    /// log em `warn`, nunca em silêncio).
+    pub fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let plan = self.restore_plan();
+        log::info!(
+            "encerramento: VT {:?} (anterior: modo {:?}, ativo {:?}, trocamos: {}); plano: KD_TEXT={}, voltar ao VT {:?}",
+            self.vt,
+            self.previous_mode,
+            self.previous_active_vt,
+            self.switched_to_ours,
+            plan.set_text,
+            plan.switch_back_to
+        );
+        if plan.set_text {
+            match vt_set_mode(&self.tty, VtMode::Text) {
+                Ok(()) => log::info!("encerramento: KD_TEXT restaurado"),
+                Err(e) => log::warn!("encerramento: KD_TEXT NÃO restaurado ({e})"),
+            }
+        }
+        if let Some(previous) = plan.switch_back_to {
+            match vt_activate_no_wait(&self.tty, previous) {
+                Ok(()) => log::info!("encerramento: VT anterior {previous} reativado"),
+                Err(e) => log::warn!("encerramento: VT anterior {previous} NÃO reativado ({e})"),
+            }
+        }
     }
 }
 
 impl Drop for VtHandle {
     fn drop(&mut self) {
-        // Devolve o console ao modo anterior (best-effort: um
-        // erro aqui não pode falhar a saída da sessão).
-        if self.previous_mode != VtMode::Graphics {
-            if let Err(e) = vt_set_mode(&self.tty, self.previous_mode) {
-                log::debug!(
-                    "VT: não foi possível restaurar o modo {:?} ({e})",
-                    self.previous_mode
-                );
-            }
-        }
+        // Rede de segurança: a saída normal é o `release`
+        // explícito da sequência de encerramento; se algum
+        // caminho esquecer, o Drop restaura na mesma ordem
+        // (KD_TEXT sempre + volta de VT), idempotente.
+        self.release();
     }
 }
 
@@ -325,5 +503,46 @@ mod tests {
         // Caminho inexistente também falha limpo.
         let result = VtHandle::acquire_from_path("/dev/tty-que-nao-existe");
         assert!(matches!(result, Err(Error::Compositor(_))));
+    }
+    #[test]
+    fn restore_plan_always_sets_text_even_if_previous_was_graphics() {
+        // O defeito de 2026-12-21: greeter Xorg deixa o VT em
+        // KD_GRAPHICS; o Drop antigo não restaurava nada e a
+        // saída ficava preta no hardware. O plano tem de pôr
+        // KD_TEXT nos dois casos.
+        for previous in [VtMode::Text, VtMode::Graphics] {
+            let plan = restore_plan(previous, Some(7), Some(7), false);
+            assert!(
+                plan.set_text,
+                "KD_TEXT tem de sair com anterior {previous:?}"
+            );
+            assert_eq!(plan.switch_back_to, None);
+        }
+    }
+
+    #[test]
+    fn restore_plan_switches_back_only_if_we_switched() {
+        // Fomos nós que ativamos o VT 8 (ativo era o 7 do
+        // greeter): voltar ao 7.
+        assert_eq!(
+            restore_plan(VtMode::Graphics, Some(7), Some(8), true).switch_back_to,
+            Some(7)
+        );
+        // Não trocamos (o nosso já era o ativo): nunca trocar
+        // — o greeter retoma neste VT.
+        assert_eq!(
+            restore_plan(VtMode::Graphics, Some(7), Some(7), false).switch_back_to,
+            None
+        );
+        // Sem leitura do VT anterior ou sem o nosso número:
+        // sem troca inventada, mas KD_TEXT sai na mesma.
+        for plan in [
+            restore_plan(VtMode::Text, None, Some(8), true),
+            restore_plan(VtMode::Text, Some(7), None, true),
+            restore_plan(VtMode::Text, Some(8), Some(8), true),
+        ] {
+            assert_eq!(plan.switch_back_to, None);
+            assert!(plan.set_text);
+        }
     }
 }

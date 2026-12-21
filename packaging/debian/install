@@ -20,3 +20,4 @@ packaging/config-example/config.toml.example usr/share/polvo-desktop
 packaging/pam.d/polvo-compositor etc/pam.d
 assets/fonts/LICENSE-OFL.txt usr/share/doc/polvo-desktop
 crates/polvo-text/assets/LICENSE-Inter.txt usr/share/doc/polvo-desktop
+packaging/udev/70-polvo-vt.rules usr/lib/udev/rules.d

@@ -1,0 +1,12 @@
+#!/bin/sh
+# ADR 0055: KDSETMODE (KD_GRAPHICS/KD_TEXT no VT da sessão)
+# exige CAP_SYS_TTY_CONFIG; sem ela a saída do compositor
+# não repõe KD_TEXT (EPERM, provado na VM 2026-12-21) e o
+# VT pode ficar em modo gráfico/preto no hardware real.
+# Best-effort: sem setcap, a sessão funciona como antes
+# (o logind também repõe o VT ao fechar a sessão).
+set -e
+if [ "$1" = "configure" ] && command -v setcap >/dev/null 2>&1; then
+    setcap cap_sys_tty_config+ep /usr/bin/polvo-compositor || true
+fi
+exit 0
