@@ -36,6 +36,7 @@ override_dh_auto_install:
 	install -D -m 755 target/release/polvo-runner debian/polvo-desktop/usr/bin/polvo-runner
 	install -D -m 755 packaging/session/polvo-desktop-session debian/polvo-desktop/usr/bin/polvo-desktop-session
 	install -D -m 644 packaging/session/niri-polvo.kdl debian/polvo-desktop/usr/share/polvo-desktop/niri-polvo.kdl
+	install -D -m 644 packaging/session/foot.ini debian/polvo-desktop/usr/share/polvo-desktop/foot.ini
 	install -D -m 644 packaging/session/polvo.desktop debian/polvo-desktop/usr/share/wayland-sessions/polvo.desktop
 	install -D -m 644 packaging/config-example/config.toml.example debian/polvo-desktop/usr/share/polvo-desktop/config.toml.example
 	install -D -m 644 packaging/README.md debian/polvo-desktop/usr/share/doc/polvo-desktop/README.packaging.md

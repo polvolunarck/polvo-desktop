@@ -16,7 +16,7 @@
 use polvo_apps::icons::IconCache;
 use polvo_apps::Catalog;
 use polvo_ipc::Window;
-use polvo_renderer::{Color, FontWeight, Rect, Renderer, Scene, Shadow, TextStyle};
+use polvo_renderer::{Color, FontWeight, Rect, Renderer, Scene, TextStyle};
 
 use crate::icons::{app_tile, Glyph, GlyphCache};
 use crate::metrics;
@@ -59,6 +59,8 @@ pub struct DockModel {
     /// Altura da superfície (pílula + margem inferior).
     pub height: u32,
     pub items: Vec<DockItem>,
+    /// "Mostrar aplicativos" realçado (grade aberta).
+    pub launcher_highlight: bool,
     pub favorites: Vec<String>,
     glyphs: GlyphCache,
 }
@@ -79,6 +81,7 @@ impl DockModel {
             width,
             height,
             items: vec![DockItem::launcher()],
+            launcher_highlight: false,
             favorites: Vec::new(),
             glyphs: GlyphCache::new(),
         }
@@ -201,7 +204,7 @@ impl DockModel {
         let grid = rects[rects.len() - 1];
         Some(Rect::new(
             grid.x - metrics::DOCK_GAP - metrics::DOCK_SEPARATOR_W as i32,
-            grid.y,
+            grid.y + (metrics::DOCK_ICON_TILE as i32 - metrics::DOCK_SEPARATOR_H as i32) / 2,
             metrics::DOCK_SEPARATOR_W,
             metrics::DOCK_SEPARATOR_H,
         ))
@@ -219,33 +222,26 @@ impl DockModel {
         let mut scene = Scene::new();
         scene.clear(Color::rgba(0, 0, 0, 0));
         let pill = self.pill_rect();
-        scene.shadow(
-            pill,
-            Shadow::new(0, 6, 18, Color::rgba(0, 0, 0, 90)),
-            metrics::DOCK_RADIUS,
-        );
+        // Sem sombra: a especificação reserva sombra para
+        // janela/popup (a sombra antiga vazava dos cantos
+        // arredondados — defeito relatado).
         scene.fill_rect(pill, theme.dock_bg, metrics::DOCK_RADIUS);
         if let Some(sep) = self.separator_rect() {
-            let color = if theme.light {
-                Color::rgba(0x1d, 0x1d, 0x23, 64)
-            } else {
-                Color::rgba(255, 255, 255, 64)
-            };
-            scene.fill_rect(sep, color, 0);
+            scene.fill_rect(sep, theme.dock_separator, 0);
         }
         let rects = self.layout();
         for (item, rect) in self.items.iter().zip(rects.iter()) {
             if item.is_launcher {
-                let img = self.glyphs.tile(
-                    Glyph::Grid,
-                    if theme.light {
-                        Color::rgb(0xd8, 0xd8, 0xe0)
-                    } else {
-                        Color::rgb(0x33, 0x33, 0x3d)
-                    },
-                    metrics::DOCK_ICON_TILE,
-                );
-                scene.image(*rect, img, 1.0);
+                // Translúcido como no mockup; com a grade
+                // aberta, realçado a 0,30.
+                let bg = if self.launcher_highlight {
+                    theme.dock_launcher_highlight
+                } else {
+                    theme.panel_pill_bg
+                };
+                scene.fill_rect(*rect, bg, metrics::DOCK_ICON_RADIUS);
+                let img = self.glyphs.glyph(Glyph::Grid, theme.panel_text, 20);
+                scene.image(Rect::new(rect.x + 12, rect.y + 12, 20, 20), img, 1.0);
             } else {
                 let (bg, glyph) = app_tile(&item.app_id, &item.name);
                 let mut drew_real = false;
@@ -412,9 +408,11 @@ mod tests {
         assert_eq!(rects[0].x, pill.x + 10);
         assert_eq!(rects[0].y, pill.y + 8);
         assert_eq!(rects[1].x - (rects[0].x + 44), 10);
-        // Separador 1×44 antes da grade, com respiro de 10.
+        // Separador 1×28 centrado antes da grade (visual 2:
+        // 44 encostava nas bordas e virava pontinhos cinzas).
         let sep = dock.separator_rect().unwrap();
-        assert_eq!((sep.width, sep.height), (1, 44));
+        assert_eq!((sep.width, sep.height), (1, 28));
+        assert_eq!(sep.y, pill.y + 8 + (44 - 28) / 2);
         assert_eq!(rects[4].x - (sep.x + 1), 10);
         assert_eq!(rects[4].x + 44, pill.x + pill.width as i32 - 10);
     }

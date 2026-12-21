@@ -718,6 +718,34 @@ impl ServerState {
                 }
             }
         }
+        // Travado (interna): o ponteiro só alcança os
+        // controles da trava (clique/arrastar abre a senha,
+        // botões respondem) — cliente nenhum recebe.
+        if self.is_locked() {
+            if let CompositorInputEvent::PointerButton {
+                button: BTN_LEFT,
+                state,
+            } = event
+            {
+                let (x, y) = self.compositor.borrow().input().pointer();
+                let output = self
+                    .primary_output_name()
+                    .and_then(|name| {
+                        self.compositor
+                            .borrow()
+                            .outputs()
+                            .get(&name)
+                            .map(|o| o.logical_size())
+                    })
+                    .unwrap_or((1920, 1080));
+                self.lock_pointer(
+                    x,
+                    y,
+                    state == PressState::Pressed,
+                    (output.0 as i32, output.1 as i32),
+                );
+            }
+        }
         // Fase 28: mover o ponteiro marca dano nas posições
         // antiga e nova do cursor software — sem isto o
         // cursor só se mexia quando um cliente gerava dano.
@@ -803,6 +831,28 @@ impl ServerState {
         } else {
             (22.0, 0.35, 6.0)
         };
+        // Placa de fundo na cor da barra, atrás do conteúdo
+        // e na frente da sombra: fecha a fresta que mostrava
+        // o papel de parede azul nos cantos superiores.
+        let plate_area = Rectangle::new(
+            Point::from((visual.rect.0.round() as i32, visual.rect.1.round() as i32)),
+            Size::from((
+                visual.rect.2.round().max(0.0) as i32,
+                visual.rect.3.round().max(0.0) as i32,
+            )),
+        );
+        elements.push(PolvoRenderElement::Pixel(crate::visual::pixel_element(
+            &programs,
+            plate_area,
+            visual.alpha,
+            crate::visual::mode::BACKING,
+            [crate::visual::WINDOW_RADIUS, 0.0, 0.0, 0.0],
+            (
+                crate::decoration::colors::bar(self.visual_light, focused),
+                [0.0; 4],
+                [0.0; 4],
+            ),
+        )));
         elements.push(PolvoRenderElement::Pixel(crate::visual::pixel_element(
             &programs,
             area,
@@ -841,7 +891,13 @@ impl ServerState {
 
     fn cursor_elements(&self, output_name: &str) -> Vec<PolvoRenderElement> {
         // Travado: sem cursor sobre o relógio (ADR 0052).
-        if self.is_locked() || self.cursor_hidden() {
+        // Sem movimento ainda: sem cursor — ele nasce em
+        // (0,0) e o miolo claro virava o pixel claro no
+        // canto superior esquerdo sobre o painel.
+        if self.is_locked()
+            || self.cursor_hidden()
+            || !self.compositor.borrow().input().pointer_seen()
+        {
             return Vec::new();
         }
         if self.primary_output_name().as_deref() != Some(output_name) {
@@ -6496,12 +6552,15 @@ mod tests {
     fn cursor_elements_follow_pointer_on_primary_output() {
         use smithay::backend::renderer::element::Element;
         let mut h = Harness::new();
-        let elements = h.state.cursor_elements("HDMI-A-1");
-        assert_eq!(elements.len(), 2, "miolo + contorno");
+        // Sem movimento ainda, nenhum cursor: o ponteiro nasce
+        // em (0,0) e desenhá-lo punha um pixel claro no canto
+        // do painel (defeito da etapa visual 2).
+        assert!(h.state.cursor_elements("HDMI-A-1").is_empty());
         assert!(h.state.cursor_elements("DP-1").is_empty());
         h.state
             .apply_input(CompositorInputEvent::PointerMotion { x: 100.0, y: 50.0 });
         let elements = h.state.cursor_elements("HDMI-A-1");
+        assert_eq!(elements.len(), 2, "miolo + contorno");
         let geometries: Vec<_> = elements
             .iter()
             .map(|e| e.geometry(smithay::utils::Scale::from(1.0)))

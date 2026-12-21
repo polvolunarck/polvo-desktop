@@ -67,6 +67,13 @@ impl SecretString {
         self.text.clear();
     }
 
+    /// Conteúdo em texto — SÓ para o "mostrar senha" da
+    /// tela de desbloquear, a pedido explícito do usuário.
+    /// Nunca logar, nunca guardar cópia.
+    pub(crate) fn reveal(&self) -> &str {
+        &self.text
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }

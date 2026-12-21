@@ -34,6 +34,11 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::{self, WpViewport},
     wp_viewporter::{self, WpViewporter},
 };
+use wayland_protocols::xdg::shell::client::{
+    xdg_surface::{self, XdgSurface},
+    xdg_toplevel::{self, XdgToplevel},
+    xdg_wm_base::{self, XdgWmBase},
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
@@ -254,6 +259,11 @@ struct WaylandState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    /// `xdg_wm_base` para janelas comuns (Configurações).
+    xdg_wm_base: Option<XdgWmBase>,
+    /// Tamanho confirmado do toplevel (0 = compositor decide).
+    toplevel_size: Option<(u32, u32)>,
+    toplevel_closed: bool,
     seat: Option<wl_seat::WlSeat>,
     output_proxies: HashMap<u32, wl_output::WlOutput>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -517,7 +527,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         state.viewporter =
                             Some(registry.bind::<WpViewporter, _, _>(name, version.min(1), qh, ()));
                     }
-                    GlobalKind::XdgWmBase | GlobalKind::Other(_) => {}
+                    GlobalKind::XdgWmBase => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    }
+                    GlobalKind::Other(_) => {}
                 }
             }
             wl_registry::Event::GlobalRemove { name } => {
@@ -870,6 +884,60 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandState {
     }
 }
 
+impl Dispatch<XdgWmBase, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Ping do compositor: responder pong ou ele mata o cliente.
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            surface.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                if width > 0 && height > 0 {
+                    state.toplevel_size = Some((width as u32, height as u32));
+                }
+            }
+            xdg_toplevel::Event::Close => {
+                state.toplevel_closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<ZwlrLayerShellV1, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -897,6 +965,8 @@ pub struct Client {
     state: WaylandState,
     surface: Option<wl_surface::WlSurface>,
     layer_surface: Option<ZwlrLayerSurfaceV1>,
+    xdg_surface: Option<XdgSurface>,
+    xdg_toplevel: Option<XdgToplevel>,
     /// Buffers shm vivos, em ordem de criação (id, buffer).
     shm_buffers: VecDeque<(u32, wl_buffer::WlBuffer)>,
     next_buffer_id: u32,
@@ -933,6 +1003,8 @@ impl Client {
             state,
             surface: None,
             layer_surface: None,
+            xdg_surface: None,
+            xdg_toplevel: None,
             shm_buffers: VecDeque::new(),
             next_buffer_id: 0,
         })
@@ -1111,6 +1183,86 @@ impl Client {
         // O `configure` inicial chega aqui (e é confirmado no handler).
         self.roundtrip()?;
         Ok(())
+    }
+
+    /// Cria uma janela comum (`xdg_toplevel`) com título e
+    /// app_id, tamanho inicial pedido ao compositor. A
+    /// entrada chega pelos mesmos `InputEvent` e o quadro
+    /// vai por `present_shm` — é a janela do
+    /// `polvo-settings`. Sem `xdg_wm_base`, erro claro.
+    pub fn create_toplevel(&mut self, title: &str, app_id: &str) -> Result<()> {
+        if self.surface.is_some() {
+            return Err(Error::Wayland(
+                "já existe uma superfície neste cliente".to_string(),
+            ));
+        }
+        let compositor = self.state.compositor.clone().ok_or_else(|| {
+            Error::Wayland("wl_compositor não anunciado pelo compositor".to_string())
+        })?;
+        let wm_base = self.state.xdg_wm_base.clone().ok_or_else(|| {
+            Error::Wayland("xdg_wm_base não anunciado pelo compositor".to_string())
+        })?;
+        let qh = self.queue.handle();
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title(title.to_string());
+        toplevel.set_app_id(app_id.to_string());
+        if let (Some(manager), Some(viewporter)) = (
+            self.state.fractional_scale_manager.clone(),
+            self.state.viewporter.clone(),
+        ) {
+            self.state.fractional_scale = Some(manager.get_fractional_scale(&surface, &qh, ()));
+            self.state.viewport = Some(viewporter.get_viewport(&surface, &qh, ()));
+        } else {
+            let int_scale = self
+                .state
+                .outputs_sorted()
+                .first()
+                .map(|o| o.scale.max(1) as i32)
+                .unwrap_or(1);
+            surface.set_buffer_scale(int_scale);
+        }
+        surface.commit();
+        self.surface = Some(surface);
+        self.xdg_surface = Some(xdg_surface);
+        self.xdg_toplevel = Some(toplevel);
+        self.roundtrip()?;
+        Ok(())
+    }
+
+    /// Tamanho confirmado do toplevel, se o compositor mandou.
+    pub fn toplevel_size(&self) -> Option<(u32, u32)> {
+        self.state.toplevel_size
+    }
+
+    /// O compositor pediu para fechar o toplevel?
+    pub fn toplevel_closed(&self) -> bool {
+        self.state.toplevel_closed
+    }
+
+    pub fn has_xdg_wm_base(&self) -> bool {
+        self.state.xdg_wm_base.is_some()
+    }
+
+    /// Destrói o toplevel e a superfície, se existirem.
+    pub fn close_toplevel(&mut self) {
+        for (_, buffer) in self.shm_buffers.drain(..) {
+            buffer.destroy();
+        }
+        self.state.fractional_scale.take();
+        self.state.viewport.take();
+        if let Some(toplevel) = self.xdg_toplevel.take() {
+            toplevel.destroy();
+        }
+        if let Some(xdg_surface) = self.xdg_surface.take() {
+            xdg_surface.destroy();
+        }
+        if let Some(surface) = self.surface.take() {
+            surface.destroy();
+        }
+        let _ = self.roundtrip();
+        let _ = self.conn.flush();
     }
 
     /// Define a região de entrada da superfície (px lógicos):

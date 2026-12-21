@@ -32,6 +32,22 @@ impl Catalog {
         Self::default()
     }
 
+    /// Catálogo a partir de entradas já montadas (capturas
+    /// de evidência e testes com conjunto controlado).
+    pub fn from_entries(mut entries: Vec<DesktopEntry>) -> Self {
+        entries.sort_by_key(|a| a.name.to_lowercase());
+        let by_id = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), i))
+            .collect();
+        Self {
+            entries,
+            by_id,
+            snapshot: Vec::new(),
+        }
+    }
+
     /// Varre os diretórios padrão e constrói o catálogo.
     pub fn scan() -> Self {
         let mut cat = Self::new();

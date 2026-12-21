@@ -246,6 +246,8 @@ pub fn run() -> Result<()> {
     };
     let mut dock = Surface::create(&dock_cfg, out_w, dock_h)?;
     let mut overlay: Option<(OverlayKind, Surface)> = None;
+    let mut banner: Option<Surface> = None;
+    let mut overlay_button_down = false;
     let mut keys = KeyTranslator::new();
     let mut panel_pos = (0.0f64, 0.0f64);
     let mut dock_pos = (0.0f64, 0.0f64);
@@ -283,6 +285,9 @@ pub fn run() -> Result<()> {
             pollfd(dock.client.poll_fd()),
         ];
         if let Some((_, surface)) = overlay.as_ref() {
+            fds.push(pollfd(surface.client.poll_fd()));
+        }
+        if let Some(surface) = banner.as_ref() {
             fds.push(pollfd(surface.client.poll_fd()));
         }
         if let Some(fd) = shell.watcher_wake_fd() {
@@ -359,11 +364,17 @@ pub fn run() -> Result<()> {
                         panel_pos.1 as i32,
                         panel.renderer.as_renderer(),
                     );
-                    match hit {
-                        PanelHit::Activities => shell.open_overlay(OverlayKind::Overview),
-                        PanelHit::QuickSettings => {
-                            shell.open_overlay(OverlayKind::QuickSettings);
+                    let toggle = |shell: &mut Shell, kind: OverlayKind| {
+                        if shell.overlay == Some(kind) {
+                            shell.close_overlay();
+                        } else {
+                            shell.open_overlay(kind);
                         }
+                    };
+                    match hit {
+                        PanelHit::Activities => toggle(&mut shell, OverlayKind::Overview),
+                        PanelHit::QuickSettings => toggle(&mut shell, OverlayKind::QuickSettings),
+                        PanelHit::DateMenu => toggle(&mut shell, OverlayKind::DateMenu),
                         PanelHit::None => {}
                     }
                 }
@@ -409,6 +420,20 @@ pub fn run() -> Result<()> {
                     match event {
                         InputEvent::PointerEnter { x, y } | InputEvent::PointerMotion { x, y } => {
                             overlay_pos = (x, y);
+                            // Arrastar slider das configurações
+                            // rápidas: prévia local, valor real
+                            // ao soltar.
+                            if overlay_button_down && *kind == OverlayKind::QuickSettings {
+                                match shell.quick_settings_hit(x as i32, y as i32) {
+                                    Some(crate::quick_settings::QuickAction::SetVolume(f)) => {
+                                        shell.preview_volume(f);
+                                    }
+                                    Some(crate::quick_settings::QuickAction::SetBrightness(f)) => {
+                                        shell.preview_brightness(f);
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         InputEvent::KeyboardModifiers {
                             depressed,
@@ -418,16 +443,28 @@ pub fn run() -> Result<()> {
                         } => {
                             keys.update_modifiers(depressed, latched, locked, group);
                         }
-                        InputEvent::PointerButton { button, pressed }
-                            if pressed && button == BTN_LEFT =>
-                        {
-                            handle_overlay_click(
-                                &mut shell,
-                                *kind,
-                                overlay_pos.0 as i32,
-                                overlay_pos.1 as i32,
-                                surface.renderer.as_renderer(),
-                            );
+                        InputEvent::PointerButton { button, pressed } if button == BTN_LEFT => {
+                            overlay_button_down = pressed;
+                            if pressed {
+                                handle_overlay_click(
+                                    &mut shell,
+                                    *kind,
+                                    overlay_pos.0 as i32,
+                                    overlay_pos.1 as i32,
+                                    surface.renderer.as_renderer(),
+                                );
+                            } else if *kind == OverlayKind::QuickSettings {
+                                // Soltou o slider: aplica o valor real.
+                                match shell
+                                    .quick_settings_hit(overlay_pos.0 as i32, overlay_pos.1 as i32)
+                                {
+                                    Some(a @ crate::quick_settings::QuickAction::SetVolume(_))
+                                    | Some(
+                                        a @ crate::quick_settings::QuickAction::SetBrightness(_),
+                                    ) => shell.apply_quick_action(a),
+                                    _ => {}
+                                }
+                            }
                         }
                         InputEvent::Key {
                             key, pressed: true, ..
@@ -526,6 +563,44 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+        // --- Banner de notificação (superfície própria no
+        // topo, sem entrada: clique passa para baixo).
+        if shell.banner_visible() && banner.is_none() {
+            let cfg = LayerConfig {
+                namespace: "polvo-banner".to_string(),
+                layer: LayerKind::Overlay,
+                anchor_top: true,
+                anchor_bottom: false,
+                anchor_left: false,
+                anchor_right: false,
+                width: 420,
+                height: 76,
+                exclusive_zone: -1,
+                keyboard: KeyboardMode::None,
+            };
+            match Surface::create(&cfg, 420, 76) {
+                Ok(mut surface) => {
+                    surface.client.set_input_region(Some((0, 0, 0, 0)));
+                    banner = Some(surface);
+                }
+                Err(e) => log::warn!("não criou o banner ({e})"),
+            }
+        }
+        if let Some(surface) = banner.as_mut() {
+            let _ = surface.dispatch();
+            let _ = surface.take_input();
+            if dirty.banner || surface.resize_if_needed().unwrap_or(false) {
+                let scene = shell.banner_scene(surface.renderer.as_renderer());
+                if let Err(e) = surface.draw(&scene) {
+                    log::warn!("não desenhou o banner ({e})");
+                }
+            }
+            if surface.closed() || !shell.banner_visible() {
+                if let Some(old) = banner.take() {
+                    old.close();
+                }
+            }
+        }
         // --- Superfícies principais fechadas = fim do shell.
         if panel.closed() {
             return Err(Error::Wayland("painel fechado pelo compositor".to_string()));
@@ -601,7 +676,7 @@ fn handle_overlay_click(
     kind: OverlayKind,
     x: i32,
     y: i32,
-    _renderer: &mut dyn Renderer,
+    renderer: &mut dyn Renderer,
 ) {
     match kind {
         OverlayKind::Overview => {
@@ -627,21 +702,38 @@ fn handle_overlay_click(
                     }
                     shell.close_overlay();
                 }
-                OverviewHit::SearchField | OverviewHit::None => {
-                    // Clique fora de cartão/pílula fecha o overview.
-                    if matches!(shell.overview.hit_test(x, y), OverviewHit::None) {
-                        shell.close_overlay();
-                    }
+                OverviewHit::SearchField => {
+                    // A busca da overview abre o lançador
+                    // (apps + arquivos recentes); digitar com
+                    // a overview aberta segue filtrando janelas.
+                    shell.open_overlay(OverlayKind::Runner);
+                }
+                OverviewHit::None => {
+                    shell.close_overlay();
                 }
             }
         }
         OverlayKind::Grid => {
-            if let Some(i) = shell.grid.hit_test(x, y) {
+            if let Some(page) = shell.grid.hit_page(x, y) {
+                shell.grid.set_page(page);
+                shell.request_overlay_redraw();
+            } else if let Some(i) = shell.grid.hit_test(x, y) {
                 let entry = shell.grid.results.get(i).map(|r| r.entry.clone());
                 if let Some(entry) = entry {
                     if let Err(e) = shell.launch_app(&entry) {
                         log::warn!("não lançou {} ({e})", entry.id);
                     }
+                    shell.close_overlay();
+                }
+            } else if shell.grid.search_rect().contains(x, y) {
+                shell.request_overlay_redraw();
+            } else if let Some(i) = dock_replica_hit(shell, x, y) {
+                // Dock visível na grade: clique funciona
+                // (launcher fecha a grade).
+                if shell.dock.items.get(i).is_some_and(|it| it.is_launcher) {
+                    shell.close_overlay();
+                } else {
+                    handle_dock_click(shell, i);
                     shell.close_overlay();
                 }
             } else {
@@ -650,23 +742,42 @@ fn handle_overlay_click(
         }
         OverlayKind::QuickSettings => match shell.quick_settings_hit(x, y) {
             Some(action) => shell.apply_quick_action(action),
-            None => shell.close_overlay(),
-        },
-        OverlayKind::Notifications => {
-            use crate::notifications::NotificationHit;
-            match shell.notifications_hit(x, y) {
-                NotificationHit::ClearAll => shell.clear_notifications(),
-                NotificationHit::Close(id) => shell.close_notification(id),
-                NotificationHit::Action(id, key) => {
-                    shell.invoke_notification_action(id, &key);
+            None => {
+                if !shell.quick_settings_contains(x, y) {
+                    shell.close_overlay();
                 }
-                NotificationHit::None => shell.close_overlay(),
+            }
+        },
+        OverlayKind::DateMenu => {
+            let hit = shell.date_menu_hit(x, y, renderer);
+            if hit == crate::date_menu::DateMenuHit::None {
+                if !shell.date_menu_contains(x, y) {
+                    shell.close_overlay();
+                }
+            } else {
+                shell.apply_date_menu_hit(hit);
+            }
+        }
+        OverlayKind::Runner => {
+            let (w, h) = (shell.overview.width, shell.overview.height);
+            if let Some(i) = shell.runner.hit_test(x, y, w, h) {
+                shell.runner.selected = i;
+                shell.runner_activate();
+            } else if !shell.runner.card_rect(w, h).contains(x, y) {
+                shell.close_overlay();
             }
         }
         OverlayKind::About => {
             shell.close_overlay();
         }
     }
+}
+
+/// Item do dock réplica (grade/overview) em coordenadas de
+/// tela cheia, se houver.
+fn dock_replica_hit(shell: &Shell, x: i32, y: i32) -> Option<usize> {
+    let dy = shell.grid.height as i32 - shell.dock.height as i32;
+    shell.dock.hit_test(x, y - dy)
 }
 
 /// Tecla no overlay aberto (teclado exclusivo).
@@ -691,28 +802,51 @@ fn handle_overlay_key(shell: &mut Shell, kind: OverlayKind, key: Key) {
                     shell.close_overlay();
                 }
             }
-            OverlayKind::QuickSettings | OverlayKind::Notifications | OverlayKind::About => {
+            OverlayKind::Runner => shell.runner_activate(),
+            OverlayKind::QuickSettings | OverlayKind::DateMenu | OverlayKind::About => {
                 shell.close_overlay()
             }
         },
         Key::Up => {
             shell.overview.move_selection_by_column(-1);
             shell.grid.move_selection_by_row(-1);
+            shell.runner.move_selection(-1);
             shell.request_overlay_redraw();
         }
         Key::Down => {
             shell.overview.move_selection_by_column(1);
             shell.grid.move_selection_by_row(1);
+            shell.runner.move_selection(1);
             shell.request_overlay_redraw();
         }
         Key::Left => {
             shell.overview.move_selection(-1);
             shell.grid.move_selection(-1);
+            if kind == OverlayKind::DateMenu {
+                shell.date_menu.prev_month();
+            }
             shell.request_overlay_redraw();
         }
         Key::Right => {
             shell.overview.move_selection(1);
             shell.grid.move_selection(1);
+            if kind == OverlayKind::DateMenu {
+                shell.date_menu.next_month();
+            }
+            shell.request_overlay_redraw();
+        }
+        Key::PageUp => {
+            if kind == OverlayKind::Grid {
+                let page = shell.grid.page.saturating_sub(1);
+                shell.grid.set_page(page);
+            }
+            shell.request_overlay_redraw();
+        }
+        Key::PageDown => {
+            if kind == OverlayKind::Grid {
+                let page = shell.grid.page + 1;
+                shell.grid.set_page(page);
+            }
             shell.request_overlay_redraw();
         }
         Key::Backspace => {
@@ -724,6 +858,11 @@ fn handle_overlay_key(shell: &mut Shell, kind: OverlayKind, key: Key) {
                 OverlayKind::Grid => {
                     shell.grid.query.pop();
                     shell.grid.rebuild(&shell.catalog, &shell.config.favorites);
+                }
+                OverlayKind::Runner => {
+                    shell.runner.query.pop();
+                    let recents = shell.recents.clone();
+                    shell.runner.rebuild(&shell.catalog, &recents);
                 }
                 _ => {}
             }
@@ -748,6 +887,11 @@ fn handle_overlay_key(shell: &mut Shell, kind: OverlayKind, key: Key) {
                 OverlayKind::Grid => {
                     shell.grid.query.push(c);
                     shell.grid.rebuild(&shell.catalog, &shell.config.favorites);
+                }
+                OverlayKind::Runner => {
+                    shell.runner.query.push(c);
+                    let recents = shell.recents.clone();
+                    shell.runner.rebuild(&shell.catalog, &recents);
                 }
                 _ => {}
             }
@@ -1141,15 +1285,15 @@ mod tests {
         // reais do estado indisponível (nunca placeholder).
         assert!(texts.iter().any(|t| t == "Wi-Fi"));
         assert!(texts.iter().any(|t| t == "Bluetooth"));
-        assert!(texts.iter().any(|t| t == "Modo escuro"));
-        assert!(texts.iter().any(|t| t.contains("indisponível")));
+        assert!(texts.iter().any(|t| t == "Tema escuro"));
+        assert!(texts.iter().any(|t| t.contains("Indisponível")));
         assert!(!texts.iter().any(|t| t.contains("Fase 5")));
         assert!(!texts.iter().any(|t| t.contains("Fase 6")));
         // Toggles sem serviço não disparam ação (hit-test vazio).
         assert!(shell.quick_settings_hit(500, 100).is_none());
-        // Central de notificações vazia. (Tela de bloqueio
+        // Calendário/notificações vazio. (Tela de bloqueio
         // NÃO é overlay do shell — ADR 0052.)
-        shell.open_overlay(OverlayKind::Notifications);
+        shell.open_overlay(OverlayKind::DateMenu);
         let center_scene = shell.overlay_scene(&mut r);
         assert!(!center_scene.commands.is_empty());
         shell.open_overlay(OverlayKind::About);
@@ -1255,10 +1399,11 @@ mod tests {
             );
         }
         assert_eq!(shell.notification_count(), 1);
-        shell.open_overlay(OverlayKind::Notifications);
-        // O clique na linha dispensa a notificação.
-        let hit = shell.notifications_hit(500, 100);
-        assert_eq!(hit, crate::notifications::NotificationHit::Close(1));
+        shell.open_overlay(OverlayKind::DateMenu);
+        // O clique no cartão dispensa a notificação.
+        let mut r = SoftwareRenderer::new(1920, 1080).unwrap();
+        let hit = shell.date_menu_hit(700, 140, &mut r);
+        assert_eq!(hit, crate::date_menu::DateMenuHit::Close(1));
         shell.close_notification(1);
         assert_eq!(shell.notification_count(), 0);
     }

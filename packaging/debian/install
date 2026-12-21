@@ -10,6 +10,7 @@ target/release/polvo-compositor usr/bin
 packaging/session/polvo-desktop-session usr/bin
 packaging/session/polvo-compositor-session usr/bin
 packaging/session/niri-polvo.kdl usr/share/polvo-desktop
+packaging/session/foot.ini usr/share/polvo-desktop
 packaging/session/polvo.desktop usr/share/wayland-sessions
 packaging/session/polvo-compositor.desktop usr/share/wayland-sessions
 packaging/config-example/config.toml.example usr/share/polvo-desktop

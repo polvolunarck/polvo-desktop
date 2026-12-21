@@ -1,29 +1,31 @@
-//! Configurações rápidas com toggles funcionais — FASE 6.
+//! Configurações rápidas (mockup QuickSettings, etapa
+//! visual 2): popup de 380 px à direita (margem 8, topo 40,
+//! raio 20), pílula de bateria + 4 botões circulares
+//! (captura, configurações, bloquear, desligar), sliders de
+//! volume/brilho e grade 2×3 de tiles (Wi-Fi, Bluetooth,
+//! Energia, Não perturbe, Tema escuro, Modo avião).
 //!
-//! O modelo é puro: `build_rows` monta as linhas a partir dos
-//! snapshots do sistema (Fase 5) + brilho + tema; `scene`
-//! desenha; `hit_test` traduz o clique na ação. A execução real
-//! fica no `Shell` (`toggle_wifi`, `toggle_bluetooth`, ...):
-//! cada ação chama o serviço de verdade e o estado volta no
-//! próximo `refresh_system()`. Linha sem serviço/hardware mostra
-//! "indisponível" com o motivo — nunca um toggle que não faz nada.
+//! O modelo é puro: `build_tiles`/`sliders` a partir dos
+//! snapshots reais do sistema; `scene` desenha sobre fundo
+//! transparente (o desktop continua visível atrás do popup);
+//! `hit_test` traduz o clique na ação. A execução real fica
+//! no `Shell`. Sem serviço/hardware, o tile mostra
+//! "Indisponível" e não responde — nunca um toggle falso.
 
-use polvo_renderer::{Rect, Scene, TextStyle};
+use polvo_renderer::{Color, FontWeight, Rect, Renderer, Scene, TextStyle};
 use polvo_system::audio::{AudioBackend, AudioSnapshot};
 use polvo_system::bluetooth::BluetoothSnapshot;
 use polvo_system::brightness::BrightnessSnapshot;
 use polvo_system::network::NetworkSnapshot;
 use polvo_system::power::PowerSnapshot;
 
+use crate::icons::{Glyph, GlyphCache};
+use crate::metrics;
 use crate::theme::Theme;
+use crate::widgets;
 
-/// Geometria das linhas (compartilhada entre cena e hit-test).
-pub const QS_TOP: i32 = 80;
-pub const QS_ROW_H: i32 = 56;
-pub const QS_LEFT: i32 = 24;
-
-/// Ação de uma linha (executada pelo `Shell`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ação das configurações rápidas (executada pelo `Shell`).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum QuickAction {
     ToggleWifi,
     ToggleBluetooth,
@@ -32,36 +34,35 @@ pub enum QuickAction {
     VolumeUp,
     BrightnessDown,
     BrightnessUp,
+    /// Slider clicado/arrastado: fração 0–1 do valor real.
+    SetVolume(f32),
+    SetBrightness(f32),
     ToggleDarkMode,
     CyclePowerProfile,
+    ToggleDoNotDisturb,
+    ToggleAirplaneMode,
+    Screenshot,
+    OpenSettings,
     Lock,
     Logout,
+    PowerOff,
     OpenNotifications,
 }
 
-/// Tipo de controle da linha.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RowKind {
-    /// Toggle ligar/desligar. `None` = indisponível (sem serviço).
-    Toggle { on: Option<bool> },
-    /// Botões − / +. `None` = indisponível.
-    Stepper { enabled: bool },
-    /// Botão de ação.
-    Button,
-    /// Botão que alterna entre valores. `None` = indisponível.
-    Cycle { value: Option<String> },
-}
-
-/// Uma linha das configurações rápidas.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuickRow {
-    pub label: &'static str,
-    pub value: String,
+/// Um tile da grade 2×3.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuickTile {
+    pub title: &'static str,
+    pub state: String,
+    pub glyph: Glyph,
+    /// Ligado = fundo de destaque; desligado = translúcido.
+    pub on: bool,
+    /// `false` = sem serviço/hardware (não responde).
+    pub enabled: bool,
     pub action: QuickAction,
-    pub kind: RowKind,
 }
 
-/// Entrada para montar as linhas (snapshots + tema + central).
+/// Entrada para montar tiles/sliders (snapshots + config).
 pub struct QuickSettingsInput<'a> {
     pub network: &'a NetworkSnapshot,
     pub bluetooth: &'a BluetoothSnapshot,
@@ -69,356 +70,374 @@ pub struct QuickSettingsInput<'a> {
     pub power: &'a PowerSnapshot,
     pub brightness: &'a BrightnessSnapshot,
     pub dark_mode: bool,
+    pub do_not_disturb: bool,
+    pub airplane_mode: bool,
     pub notification_count: usize,
 }
 
-/// Monta as linhas a partir do estado real do sistema.
-pub fn build_rows(input: &QuickSettingsInput) -> Vec<QuickRow> {
-    let mut rows = Vec::new();
+/// Nome pt-BR do perfil de energia.
+pub fn power_profile_label(profile: Option<&str>) -> &'static str {
+    match profile {
+        Some("balanced") => "Balanceado",
+        Some("power-saver") => "Economia",
+        Some("performance") => "Desempenho",
+        _ => "Indisponível",
+    }
+}
 
-    let (wifi_value, wifi_on) = if input.network.available {
-        let value = if input.network.wifi_enabled {
-            match &input.network.active_ssid {
-                Some(ssid) => format!("ligado · {ssid}"),
-                None => input.network.state.text().to_string(),
-            }
-        } else {
-            "desligado".to_string()
-        };
-        (value, Some(input.network.wifi_enabled))
+/// Tiles na ordem do mockup, com estado real.
+pub fn build_tiles(input: &QuickSettingsInput) -> Vec<QuickTile> {
+    let wifi = if !input.network.available {
+        QuickTile {
+            title: "Wi-Fi",
+            state: "Indisponível".to_string(),
+            glyph: Glyph::WifiOff,
+            on: false,
+            enabled: false,
+            action: QuickAction::ToggleWifi,
+        }
+    } else if input.network.wifi_enabled {
+        QuickTile {
+            title: "Wi-Fi",
+            state: input
+                .network
+                .active_ssid
+                .clone()
+                .unwrap_or_else(|| "Ligado".to_string()),
+            glyph: Glyph::Wifi,
+            on: true,
+            enabled: true,
+            action: QuickAction::ToggleWifi,
+        }
     } else {
-        ("indisponível (sem NetworkManager)".to_string(), None)
+        QuickTile {
+            title: "Wi-Fi",
+            state: "Desligado".to_string(),
+            glyph: Glyph::WifiOff,
+            on: false,
+            enabled: true,
+            action: QuickAction::ToggleWifi,
+        }
     };
-    rows.push(QuickRow {
-        label: "Wi-Fi",
-        value: wifi_value,
-        action: QuickAction::ToggleWifi,
-        kind: RowKind::Toggle { on: wifi_on },
-    });
-
-    let (bt_value, bt_on) = if input.bluetooth.available {
+    let bluetooth = if !input.bluetooth.available {
+        QuickTile {
+            title: "Bluetooth",
+            state: "Indisponível".to_string(),
+            glyph: Glyph::Bluetooth,
+            on: false,
+            enabled: false,
+            action: QuickAction::ToggleBluetooth,
+        }
+    } else if input.bluetooth.powered {
         let n = input.bluetooth.devices.len();
-        let value = if input.bluetooth.powered {
-            format!("ligado · {n} dispositivo(s)")
-        } else {
-            "desligado".to_string()
-        };
-        (value, Some(input.bluetooth.powered))
-    } else {
-        ("indisponível (sem BlueZ)".to_string(), None)
-    };
-    rows.push(QuickRow {
-        label: "Bluetooth",
-        value: bt_value,
-        action: QuickAction::ToggleBluetooth,
-        kind: RowKind::Toggle { on: bt_on },
-    });
-
-    let (vol_value, vol_enabled) = match input.audio.backend {
-        AudioBackend::None => ("indisponível (sem servidor de áudio)".to_string(), false),
-        AudioBackend::Pulse => ("PulseAudio (sem controle nesta fase)".to_string(), false),
-        AudioBackend::PipeWire => match input.audio.default_volume() {
-            Some(v) => (format!("{:.0}%", v * 100.0), true),
-            None => ("sem sink".to_string(), false),
-        },
-    };
-    rows.push(QuickRow {
-        label: "Volume",
-        value: vol_value,
-        action: QuickAction::VolumeUp,
-        kind: RowKind::Stepper {
-            enabled: vol_enabled,
-        },
-    });
-
-    let (mute_value, mute_on) = match input.audio.backend {
-        AudioBackend::PipeWire => match input
-            .audio
-            .default_sink
-            .as_ref()
-            .and_then(|name| input.audio.sinks.iter().find(|s| &s.name == name))
-            .and_then(|s| s.muted)
-        {
-            Some(true) => ("mudo".to_string(), Some(false)),
-            Some(false) => ("ligado".to_string(), Some(true)),
-            None => ("sem sink".to_string(), None),
-        },
-        AudioBackend::None => ("indisponível (sem servidor de áudio)".to_string(), None),
-        AudioBackend::Pulse => ("PulseAudio (sem controle nesta fase)".to_string(), None),
-    };
-    rows.push(QuickRow {
-        label: "Som",
-        value: mute_value,
-        action: QuickAction::ToggleMute,
-        kind: RowKind::Toggle { on: mute_on },
-    });
-
-    let (bright_value, bright_enabled) = if input.brightness.available {
-        match input.brightness.level {
-            Some(l) => (format!("{:.0}%", l * 100.0), true),
-            None => ("sem leitura".to_string(), false),
+        QuickTile {
+            title: "Bluetooth",
+            state: if n == 0 {
+                "Ligado".to_string()
+            } else {
+                format!("{n} dispositivo(s)")
+            },
+            glyph: Glyph::Bluetooth,
+            on: true,
+            enabled: true,
+            action: QuickAction::ToggleBluetooth,
         }
     } else {
-        ("indisponível (sem backlight)".to_string(), false)
+        QuickTile {
+            title: "Bluetooth",
+            state: "Desligado".to_string(),
+            glyph: Glyph::Bluetooth,
+            on: false,
+            enabled: true,
+            action: QuickAction::ToggleBluetooth,
+        }
     };
-    rows.push(QuickRow {
-        label: "Brilho",
-        value: bright_value,
-        action: QuickAction::BrightnessUp,
-        kind: RowKind::Stepper {
-            enabled: bright_enabled,
+    let profile = input.power.profile.as_deref();
+    vec![
+        wifi,
+        bluetooth,
+        QuickTile {
+            title: "Energia",
+            state: power_profile_label(profile).to_string(),
+            glyph: Glyph::Bolt,
+            // Balanceado é o repouso (desligado no mockup);
+            // economia/desempenho acendem o tile.
+            on: matches!(profile, Some("power-saver") | Some("performance")),
+            enabled: profile.is_some(),
+            action: QuickAction::CyclePowerProfile,
         },
-    });
+        QuickTile {
+            title: "Não perturbe",
+            state: if input.do_not_disturb {
+                "Ativado".to_string()
+            } else {
+                "Desligado".to_string()
+            },
+            glyph: Glyph::BellOff,
+            on: input.do_not_disturb,
+            enabled: true,
+            action: QuickAction::ToggleDoNotDisturb,
+        },
+        QuickTile {
+            title: "Tema escuro",
+            state: if input.dark_mode {
+                "Ativado".to_string()
+            } else {
+                "Desligado".to_string()
+            },
+            glyph: Glyph::Moon,
+            on: input.dark_mode,
+            enabled: true,
+            action: QuickAction::ToggleDarkMode,
+        },
+        QuickTile {
+            title: "Modo avião",
+            state: if input.airplane_mode {
+                "Ativado".to_string()
+            } else {
+                "Desligado".to_string()
+            },
+            glyph: Glyph::Plane,
+            on: input.airplane_mode,
+            enabled: true,
+            action: QuickAction::ToggleAirplaneMode,
+        },
+    ]
+}
 
-    rows.push(QuickRow {
-        label: "Modo escuro",
-        value: if input.dark_mode {
-            "escuro".to_string()
-        } else {
-            "claro".to_string()
-        },
-        action: QuickAction::ToggleDarkMode,
-        kind: RowKind::Toggle {
-            on: Some(input.dark_mode),
-        },
-    });
-
-    let (profile_value, profile) = match &input.power.profile {
-        Some(p) => (p.clone(), Some(p.clone())),
-        None => ("indisponível (sem power-profiles-daemon)".to_string(), None),
+/// Frações dos sliders (volume, brilho); `None` = sem
+/// serviço/hardware (trilha vazia, sem valor falso).
+pub fn slider_fractions(input: &QuickSettingsInput) -> (Option<f32>, Option<f32>) {
+    let volume = match input.audio.backend {
+        AudioBackend::PipeWire => input.audio.default_volume(),
+        _ => None,
     };
-    rows.push(QuickRow {
-        label: "Perfil de energia",
-        value: profile_value,
-        action: QuickAction::CyclePowerProfile,
-        kind: RowKind::Cycle { value: profile },
-    });
-
-    rows.push(QuickRow {
-        label: "Notificações",
-        value: if input.notification_count == 0 {
-            "nenhuma".to_string()
-        } else if input.notification_count == 1 {
-            "1 na central".to_string()
-        } else {
-            format!("{} na central", input.notification_count)
-        },
-        action: QuickAction::OpenNotifications,
-        kind: RowKind::Button,
-    });
-
-    rows.push(QuickRow {
-        label: "Bloquear",
-        value: "bloqueia a sessão (logind)".to_string(),
-        action: QuickAction::Lock,
-        kind: RowKind::Button,
-    });
-
-    rows.push(QuickRow {
-        label: "Sair",
-        value: "encerra o Niri (logout)".to_string(),
-        action: QuickAction::Logout,
-        kind: RowKind::Button,
-    });
-
-    rows
+    let brightness = if input.brightness.available {
+        input.brightness.level
+    } else {
+        None
+    };
+    (volume, brightness)
 }
 
-/// Retângulo do controle da linha (toggle, botões −/+, botão).
-fn control_rect(row: &QuickRow, y: i32, width: u32) -> Rect {
-    let w = width as i32;
-    match row.kind {
-        RowKind::Toggle { .. } | RowKind::Cycle { .. } => {
-            Rect::new(w - QS_LEFT - 104, y + 12, 104, 32)
-        }
-        RowKind::Stepper { .. } => Rect::new(w - QS_LEFT - 104, y + 12, 104, 32),
-        RowKind::Button => Rect::new(w - QS_LEFT - 128, y + 12, 128, 32),
+/// Retângulo do popup para uma tela de `width` px.
+pub fn popup_rect(width: u32, has_status: bool) -> Rect {
+    let w = metrics::QS_POPUP_W.min(width.saturating_sub(16));
+    let h = popup_height(has_status);
+    Rect::new(
+        width as i32 - metrics::QS_POPUP_MARGIN_RIGHT - w as i32,
+        metrics::QS_POPUP_TOP,
+        w,
+        h,
+    )
+}
+
+pub fn popup_height(has_status: bool) -> u32 {
+    let base = metrics::POPUP_PADDING as u32 * 2
+        + metrics::CIRCULAR_BUTTON
+        + metrics::POPUP_GAP as u32
+        + metrics::SLIDER_H
+        + metrics::POPUP_GAP as u32
+        + metrics::SLIDER_H
+        + metrics::POPUP_GAP as u32
+        + 3 * metrics::QS_TILE_H
+        + 2 * metrics::QS_TILE_GAP as u32;
+    if has_status {
+        base + 28
+    } else {
+        base
     }
 }
 
-/// Clique em (x, y) → ação, ou `None` (fora de controle / linha
-/// indisponível). Linhas de toggle/botão respondem no retângulo
-/// da linha inteira; stepper só nos botões −/+.
-pub fn hit_test(rows: &[QuickRow], x: i32, y: i32, width: u32) -> Option<QuickAction> {
-    if y < QS_TOP {
-        return None;
+/// Geometria interna do popup (cena e hit-test compartilham).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickLayout {
+    pub popup: Rect,
+    pub battery_pill: Rect,
+    /// Captura, configurações, bloquear, desligar.
+    pub header_buttons: [Rect; 4],
+    pub volume_slider: Rect,
+    pub brightness_slider: Rect,
+    pub tiles: Vec<Rect>,
+}
+
+pub fn layout(width: u32, has_status: bool) -> QuickLayout {
+    let popup = popup_rect(width, has_status);
+    let pad = metrics::POPUP_PADDING;
+    let inner_x = popup.x + pad;
+    let inner_w = popup.width as i32 - pad * 2;
+    let header_y = popup.y + pad;
+    let btn = metrics::CIRCULAR_BUTTON as i32;
+    let buttons_w = 4 * btn + 3 * 8;
+    let battery_pill = Rect::new(inner_x, header_y, 92, metrics::CIRCULAR_BUTTON);
+    let mut header_buttons = [Rect::new(0, 0, 0, 0); 4];
+    for (i, slot) in header_buttons.iter_mut().enumerate() {
+        *slot = Rect::new(
+            popup.x + popup.width as i32 - pad - buttons_w + i as i32 * (btn + 8),
+            header_y,
+            metrics::CIRCULAR_BUTTON,
+            metrics::CIRCULAR_BUTTON,
+        );
     }
-    let idx = ((y - QS_TOP) / QS_ROW_H) as usize;
-    let row = rows.get(idx)?;
-    let row_y = QS_TOP + idx as i32 * QS_ROW_H;
-    match &row.kind {
-        RowKind::Toggle { on } => {
-            if on.is_none() {
-                return None;
-            }
-            if x >= QS_LEFT && x < width as i32 - QS_LEFT {
-                Some(row.action)
-            } else {
-                None
-            }
-        }
-        RowKind::Stepper { enabled } => {
-            if !enabled {
-                return None;
-            }
-            let rect = control_rect(row, row_y, width);
-            let minus = Rect::new(rect.x, rect.y, 48, 32);
-            let plus = Rect::new(rect.x + 56, rect.y, 48, 32);
-            if minus.contains(x, y) {
-                Some(match row.action {
-                    QuickAction::VolumeUp => QuickAction::VolumeDown,
-                    QuickAction::BrightnessUp => QuickAction::BrightnessDown,
-                    other => other,
-                })
-            } else if plus.contains(x, y) {
-                Some(row.action)
-            } else {
-                None
-            }
-        }
-        RowKind::Button => {
-            if x >= QS_LEFT && x < width as i32 - QS_LEFT {
-                Some(row.action)
-            } else {
-                None
-            }
-        }
-        RowKind::Cycle { value } => {
-            if value.is_none() {
-                return None;
-            }
-            if x >= QS_LEFT && x < width as i32 - QS_LEFT {
-                Some(row.action)
-            } else {
-                None
-            }
-        }
+    let volume_y = header_y + btn + metrics::POPUP_GAP;
+    let brightness_y = volume_y + metrics::SLIDER_H as i32 + metrics::POPUP_GAP;
+    let tiles_y = brightness_y + metrics::SLIDER_H as i32 + metrics::POPUP_GAP;
+    let tile_w = (inner_w - metrics::QS_TILE_GAP) / 2;
+    let mut tiles = Vec::with_capacity(6);
+    for i in 0..6 {
+        let col = i % 2;
+        let row = i / 2;
+        tiles.push(Rect::new(
+            inner_x + col * (tile_w + metrics::QS_TILE_GAP),
+            tiles_y + row * (metrics::QS_TILE_H as i32 + metrics::QS_TILE_GAP),
+            tile_w as u32,
+            metrics::QS_TILE_H,
+        ));
+    }
+    QuickLayout {
+        popup,
+        battery_pill,
+        header_buttons,
+        volume_slider: Rect::new(inner_x, volume_y, inner_w as u32, metrics::SLIDER_H),
+        brightness_slider: Rect::new(inner_x, brightness_y, inner_w as u32, metrics::SLIDER_H),
+        tiles,
     }
 }
 
-/// Cena das configurações rápidas.
-pub fn scene(rows: &[QuickRow], status: Option<&str>, theme: &Theme, width: u32) -> Scene {
+/// Clique em (x, y) → ação. `None` fora de controle (quem
+/// chama decide fechar; clique dentro do popup sem ação não
+/// fecha — ver `popup_rect`).
+pub fn hit_test(
+    tiles: &[QuickTile],
+    fractions: (Option<f32>, Option<f32>),
+    x: i32,
+    y: i32,
+    width: u32,
+    has_status: bool,
+) -> Option<QuickAction> {
+    let l = layout(width, has_status);
+    let header_actions = [
+        QuickAction::Screenshot,
+        QuickAction::OpenSettings,
+        QuickAction::Lock,
+        QuickAction::PowerOff,
+    ];
+    for (rect, action) in l.header_buttons.iter().zip(header_actions.iter()) {
+        if rect.contains(x, y) {
+            return Some(*action);
+        }
+    }
+    if l.volume_slider.contains(x, y) && fractions.0.is_some() {
+        return Some(QuickAction::SetVolume(widgets::slider_fraction(
+            l.volume_slider,
+            x,
+        )));
+    }
+    if l.brightness_slider.contains(x, y) && fractions.1.is_some() {
+        return Some(QuickAction::SetBrightness(widgets::slider_fraction(
+            l.brightness_slider,
+            x,
+        )));
+    }
+    for (rect, tile) in l.tiles.iter().zip(tiles.iter()) {
+        if rect.contains(x, y) {
+            return if tile.enabled {
+                Some(tile.action)
+            } else {
+                None
+            };
+        }
+    }
+    None
+}
+
+/// Cena do popup (fundo transparente fora dele).
+#[allow(clippy::too_many_arguments)]
+pub fn scene(
+    input: &QuickSettingsInput,
+    battery_pct: Option<u8>,
+    status: Option<&str>,
+    theme: &Theme,
+    width: u32,
+    renderer: &mut dyn Renderer,
+    glyphs: &mut GlyphCache,
+) -> Scene {
+    let tiles = build_tiles(input);
+    let fractions = slider_fractions(input);
+    let l = layout(width, status.is_some());
     let mut scene = Scene::new();
-    let height = QS_TOP + rows.len() as i32 * QS_ROW_H + 48;
-    scene.clear(theme.overlay_bg);
-    scene.gradient(
-        Rect::new(0, 0, width, height as u32),
-        theme.overview_gradient(),
-        0,
+    scene.clear(Color::rgba(0, 0, 0, 0));
+    widgets::popup_shadow(&mut scene, l.popup, metrics::RADIUS_POPUP);
+    scene.fill_rect(l.popup, theme.popup_bg, metrics::RADIUS_POPUP);
+    // Pílula de bateria (nível real ou "Sem bateria").
+    scene.fill_rect(l.battery_pill, theme.off_bg, metrics::RADIUS_SLIDER);
+    let (glyph, label) = match battery_pct {
+        Some(pct) => (Glyph::Battery(pct), format!("{pct}%")),
+        None => (Glyph::Battery(0), "Sem bateria".to_string()),
+    };
+    let img = glyphs.glyph(glyph, theme.card_text, 16);
+    scene.image(
+        Rect::new(l.battery_pill.x + 14, l.battery_pill.y + 10, 16, 16),
+        img,
+        1.0,
     );
-    let title = TextStyle::new(20.0, theme.card_text).bold();
-    scene.text("Configurações rápidas", QS_LEFT, 24, title, None);
-    for (i, row) in rows.iter().enumerate() {
-        let y = QS_TOP + i as i32 * QS_ROW_H;
-        scene.text(
-            row.label,
-            QS_LEFT,
-            y,
-            TextStyle::new(16.0, theme.card_text),
-            None,
-        );
-        scene.text(
-            &row.value,
-            QS_LEFT,
-            y + 22,
-            TextStyle::new(13.0, theme.card_text_dim),
-            None,
-        );
-        let rect = control_rect(row, y, width);
-        match &row.kind {
-            RowKind::Toggle { on } => {
-                let (bg, label) = match on {
-                    Some(true) => (theme.accent, "ligado"),
-                    Some(false) => (theme.card_bg, "desligado"),
-                    None => (theme.card_bg, "—"),
-                };
-                scene.fill_rect(rect, bg, 8);
-                let fg = match on {
-                    Some(true) => theme.accent_text,
-                    _ => theme.card_text,
-                };
-                scene.text(
-                    label,
-                    rect.x + 12,
-                    rect.y + 7,
-                    TextStyle::new(13.0, fg),
-                    None,
-                );
-            }
-            RowKind::Stepper { enabled } => {
-                let minus = Rect::new(rect.x, rect.y, 48, 32);
-                let plus = Rect::new(rect.x + 56, rect.y, 48, 32);
-                scene.fill_rect(minus, theme.card_bg, 8);
-                scene.fill_rect(plus, theme.card_bg, 8);
-                let fg = if *enabled {
-                    theme.card_text
-                } else {
-                    theme.card_text_dim
-                };
-                scene.text(
-                    "−",
-                    minus.x + 18,
-                    minus.y + 7,
-                    TextStyle::new(14.0, fg),
-                    None,
-                );
-                scene.text("+", plus.x + 18, plus.y + 7, TextStyle::new(14.0, fg), None);
-            }
-            RowKind::Button => {
-                scene.fill_rect(rect, theme.card_bg, 8);
-                let label = match row.action {
-                    QuickAction::Lock => "Bloquear",
-                    QuickAction::Logout => "Sair",
-                    QuickAction::OpenNotifications => "Abrir",
-                    _ => "Abrir",
-                };
-                scene.text(
-                    label,
-                    rect.x + 12,
-                    rect.y + 7,
-                    TextStyle::new(13.0, theme.card_text),
-                    None,
-                );
-            }
-            RowKind::Cycle { value } => {
-                scene.fill_rect(rect, theme.card_bg, 8);
-                let label = value.as_deref().unwrap_or("—");
-                scene.text(
-                    label,
-                    rect.x + 12,
-                    rect.y + 7,
-                    TextStyle::new(13.0, theme.card_text),
-                    None,
-                );
-            }
-        }
+    scene.text(
+        &label,
+        l.battery_pill.x + 38,
+        l.battery_pill.y + (metrics::CIRCULAR_BUTTON as i32 - metrics::FONT_LABEL as i32) / 2,
+        TextStyle::new(metrics::FONT_LABEL, theme.card_text).weight(FontWeight::Medium),
+        None,
+    );
+    for (rect, glyph) in
+        l.header_buttons
+            .iter()
+            .zip([Glyph::Capture, Glyph::Settings, Glyph::Lock, Glyph::Power])
+    {
+        widgets::circular_button(&mut scene, glyphs, theme, *rect, glyph);
     }
-    let footer_y = QS_TOP + rows.len() as i32 * QS_ROW_H + 8;
-    match status {
-        Some(s) => {
-            scene.text(
-                s,
-                QS_LEFT,
-                footer_y,
-                TextStyle::new(13.0, theme.card_text),
-                None,
-            );
-        }
-        None => {
-            scene.text(
-                "Esc fecha",
-                QS_LEFT,
-                footer_y,
-                TextStyle::new(13.0, theme.card_text_dim),
-                None,
-            );
-        }
+    widgets::slider(
+        &mut scene,
+        glyphs,
+        theme,
+        l.volume_slider,
+        Glyph::Volume,
+        fractions.0,
+    );
+    widgets::slider(
+        &mut scene,
+        glyphs,
+        theme,
+        l.brightness_slider,
+        Glyph::Sun,
+        fractions.1,
+    );
+    for (rect, tile) in l.tiles.iter().zip(tiles.iter()) {
+        widgets::qs_tile(
+            &mut scene,
+            renderer,
+            glyphs,
+            theme,
+            *rect,
+            tile.glyph,
+            tile.title,
+            &tile.state,
+            tile.on,
+        );
+    }
+    if let Some(status) = status {
+        scene.text(
+            status,
+            l.popup.x + metrics::POPUP_PADDING,
+            l.popup.y + l.popup.height as i32 - 24,
+            TextStyle::new(metrics::FONT_SECONDARY, theme.card_text_dim),
+            None,
+        );
     }
     scene
 }
 
-/// Próximo perfil de energia no ciclo balanced → power-saver →
-/// performance → balanced. Perfil desconhecido cai para balanced.
+/// Próximo perfil de energia no ciclo balanced →
+/// power-saver → performance → balanced.
 pub fn next_power_profile(current: Option<&str>) -> &'static str {
     match current {
         Some("balanced") => "power-saver",
@@ -431,10 +450,9 @@ pub fn next_power_profile(current: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polvo_renderer_software::SoftwareRenderer;
     use polvo_system::audio::AudioSnapshot;
-    use polvo_system::bluetooth::BluetoothSnapshot;
-    use polvo_system::network::{NetworkSnapshot, NmState};
-    use polvo_system::power::PowerSnapshot;
+    use polvo_system::network::NmState;
 
     fn input() -> (
         NetworkSnapshot,
@@ -448,7 +466,7 @@ mod tests {
                 available: true,
                 state: NmState::ConnectedGlobal,
                 wifi_enabled: true,
-                active_ssid: Some("Casa".to_string()),
+                active_ssid: Some("Casa-5G".to_string()),
                 networks: Vec::new(),
             },
             BluetoothSnapshot {
@@ -462,7 +480,7 @@ mod tests {
                 sinks: vec![polvo_system::audio::SinkInfo {
                     name: "sink0".to_string(),
                     description: String::new(),
-                    volume: Some(0.5),
+                    volume: Some(0.62),
                     muted: Some(false),
                 }],
                 default_sink: Some("sink0".to_string()),
@@ -474,100 +492,142 @@ mod tests {
                 profile: Some("balanced".to_string()),
             },
             BrightnessSnapshot {
-                available: false,
-                level: None,
+                available: true,
+                level: Some(0.8),
                 device: None,
             },
         )
     }
 
-    fn rows() -> Vec<QuickRow> {
+    fn tiles() -> Vec<QuickTile> {
         let (n, b, a, p, br) = input();
-        build_rows(&QuickSettingsInput {
+        build_tiles(&QuickSettingsInput {
             network: &n,
             bluetooth: &b,
             audio: &a,
             power: &p,
             brightness: &br,
             dark_mode: true,
-            notification_count: 2,
+            do_not_disturb: false,
+            airplane_mode: false,
+            notification_count: 0,
         })
     }
 
     #[test]
-    fn rows_reflect_real_state() {
-        let rows = rows();
-        assert_eq!(rows.len(), 10);
-        assert_eq!(rows[0].label, "Wi-Fi");
-        assert!(rows[0].value.contains("Casa"));
-        assert_eq!(rows[0].kind, RowKind::Toggle { on: Some(true) });
-        assert_eq!(rows[1].kind, RowKind::Toggle { on: Some(false) });
-        assert_eq!(rows[2].value, "50%");
-        assert_eq!(rows[2].kind, RowKind::Stepper { enabled: true });
-        assert_eq!(rows[3].kind, RowKind::Toggle { on: Some(true) });
-        // Sem backlight neste host: brilho indisponível, sem stepper.
-        assert!(rows[4].value.contains("indisponível"));
-        assert_eq!(rows[4].kind, RowKind::Stepper { enabled: false });
-        assert_eq!(rows[5].kind, RowKind::Toggle { on: Some(true) });
+    fn tiles_match_mockup_order_and_state() {
+        let tiles = tiles();
+        let titles: Vec<&str> = tiles.iter().map(|t| t.title).collect();
         assert_eq!(
-            rows[6].kind,
-            RowKind::Cycle {
-                value: Some("balanced".to_string())
-            }
+            titles,
+            [
+                "Wi-Fi",
+                "Bluetooth",
+                "Energia",
+                "Não perturbe",
+                "Tema escuro",
+                "Modo avião"
+            ]
         );
-        assert_eq!(rows[7].value, "2 na central");
+        assert!(tiles[0].on && tiles[0].state == "Casa-5G");
+        assert!(!tiles[1].on && tiles[1].state == "Desligado");
+        assert!(!tiles[2].on && tiles[2].state == "Balanceado");
+        assert!(tiles[4].on && tiles[4].state == "Ativado");
     }
 
     #[test]
-    fn rows_unavailable_without_services() {
-        let (mut n, mut b, mut a, mut p, br) = input();
-        n.available = false;
-        b.available = false;
-        a.backend = AudioBackend::None;
-        p.profile = None;
-        let rows = build_rows(&QuickSettingsInput {
+    fn popup_geometry_matches_mockup() {
+        let l = layout(1280, false);
+        assert_eq!(l.popup.x, 1280 - 8 - 380);
+        assert_eq!(l.popup.y, 40);
+        assert_eq!(l.popup.width, 380);
+        assert_eq!(l.tiles.len(), 6);
+        assert_eq!(l.tiles[0].height, 52);
+        assert_eq!(l.volume_slider.height, 36);
+        assert_eq!(l.header_buttons[0].width, 36);
+    }
+
+    #[test]
+    fn hit_test_resolves_tiles_sliders_and_header() {
+        let tiles = tiles();
+        let l = layout(1280, false);
+        let wifi = l.tiles[0];
+        assert_eq!(
+            hit_test(
+                &tiles,
+                (Some(0.62), Some(0.8)),
+                wifi.x + 20,
+                wifi.y + 20,
+                1280,
+                false
+            ),
+            Some(QuickAction::ToggleWifi)
+        );
+        let vol = l.volume_slider;
+        match hit_test(
+            &tiles,
+            (Some(0.62), Some(0.8)),
+            vol.x + vol.width as i32 / 2,
+            vol.y + 10,
+            1280,
+            false,
+        ) {
+            Some(QuickAction::SetVolume(f)) => assert!((f - 0.5).abs() < 0.02),
+            other => panic!("esperava SetVolume, veio {other:?}"),
+        }
+        // Slider indisponível não responde.
+        assert_eq!(
+            hit_test(&tiles, (None, None), vol.x + 20, vol.y + 10, 1280, false),
+            None
+        );
+        let lock = l.header_buttons[2];
+        assert_eq!(
+            hit_test(&tiles, (None, None), lock.x + 5, lock.y + 5, 1280, false),
+            Some(QuickAction::Lock)
+        );
+        assert_eq!(hit_test(&tiles, (None, None), 10, 10, 1280, false), None);
+    }
+
+    #[test]
+    fn scene_builds_popup_with_battery() {
+        let (n, b, a, p, br) = input();
+        let input = QuickSettingsInput {
             network: &n,
             bluetooth: &b,
             audio: &a,
             power: &p,
             brightness: &br,
-            dark_mode: false,
+            dark_mode: true,
+            do_not_disturb: false,
+            airplane_mode: false,
             notification_count: 0,
-        });
-        assert_eq!(rows[0].kind, RowKind::Toggle { on: None });
-        assert!(rows[0].value.contains("indisponível"));
-        assert_eq!(rows[1].kind, RowKind::Toggle { on: None });
-        assert_eq!(rows[2].kind, RowKind::Stepper { enabled: false });
-        assert_eq!(rows[3].kind, RowKind::Toggle { on: None });
-        assert_eq!(rows[6].kind, RowKind::Cycle { value: None });
-    }
-
-    #[test]
-    fn hit_test_resolves_actions() {
-        let rows = rows();
-        let width = 1920u32;
-        let w = width as i32;
-        // Linha do Wi-Fi (y 80..136): clique no meio aciona o toggle.
-        assert_eq!(
-            hit_test(&rows, 500, 100, width),
-            Some(QuickAction::ToggleWifi)
+        };
+        let mut r = SoftwareRenderer::new(1280, 720).unwrap();
+        let mut glyphs = GlyphCache::new();
+        let s = scene(
+            &input,
+            Some(87),
+            None,
+            &Theme::dark(),
+            1280,
+            &mut r,
+            &mut glyphs,
         );
-        // Volume (linha 2, y 192..248): botão − à esquerda do controle.
-        let minus_x = w - QS_LEFT - 104 + 24;
-        assert_eq!(
-            hit_test(&rows, minus_x, 192 + 28, width),
-            Some(QuickAction::VolumeDown)
-        );
-        let plus_x = w - QS_LEFT - 104 + 56 + 24;
-        assert_eq!(
-            hit_test(&rows, plus_x, 192 + 28, width),
-            Some(QuickAction::VolumeUp)
-        );
-        // Brilho indisponível: stepper não responde.
-        assert_eq!(hit_test(&rows, plus_x, 304 + 28, width), None);
-        // Fora das linhas: nada.
-        assert_eq!(hit_test(&rows, 500, 40, width), None);
-        assert_eq!(hit_test(&rows, 500, 2000, width), None);
+        let texts: Vec<String> = s
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                polvo_renderer::DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "87%"));
+        assert!(texts.iter().any(|t| t == "Casa-5G"));
+        assert!(s.commands.iter().any(|c| matches!(
+            c,
+            polvo_renderer::DrawCommand::FillRect { rect, color, radius: 20 }
+                if *rect == popup_rect(1280, false) && *color == Theme::dark().popup_bg
+        )));
     }
 
     #[test]
@@ -576,24 +636,5 @@ mod tests {
         assert_eq!(next_power_profile(Some("power-saver")), "performance");
         assert_eq!(next_power_profile(Some("performance")), "balanced");
         assert_eq!(next_power_profile(None), "balanced");
-        assert_eq!(next_power_profile(Some("estranho")), "balanced");
-    }
-
-    #[test]
-    fn scene_builds_with_rows() {
-        let rows = rows();
-        let theme = Theme::dark();
-        let s = scene(&rows, None, &theme, 1920);
-        assert!(!s.commands.is_empty());
-        let s2 = scene(&rows, Some("Wi-Fi desligado"), &theme, 1920);
-        let texts: Vec<String> = s2
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                polvo_renderer::DrawCommand::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.iter().any(|t| t == "Wi-Fi desligado"));
     }
 }

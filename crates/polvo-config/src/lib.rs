@@ -30,9 +30,16 @@ pub struct Config {
     /// Mostra os segundos no relógio do painel (Fase 6).
     pub show_seconds: bool,
     /// Cor de destaque: "blue" (padrão, o azul do tema),
-    /// "teal", "purple" ou "orange" (o shell lê via
+    /// "teal", "purple", "orange" ou "pink" (o shell lê via
     /// `Theme::from_config`).
     pub accent: String,
+    /// Não perturbe: banners de notificação não aparecem
+    /// (a central continua guardando; tile das configurações
+    /// rápidas e interruptor do calendário leem/escrevem).
+    pub do_not_disturb: bool,
+    /// Modo avião ligado pelo tile das configurações
+    /// rápidas (desliga Wi-Fi e Bluetooth ao ligar).
+    pub airplane_mode: bool,
     /// Atalhos de teclado do compositor próprio (seção
     /// `[shortcuts]`; o compositor lê via `ShortcutMap`).
     pub shortcuts: ShortcutsConfig,
@@ -41,8 +48,9 @@ pub struct Config {
     pub lock: LockConfig,
 }
 
-/// Tela de bloqueio do compositor próprio (ADR 0052): relógio
-/// gigante em fundo preto, desbloqueio pela senha (PAM).
+/// Tela de bloqueio do compositor próprio (ADR 0052/0054):
+/// relógio gigante sobre o papel de parede escurecido,
+/// desbloqueio pela senha (PAM).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LockConfig {
@@ -145,6 +153,8 @@ impl Default for Config {
             favorites: Vec::new(),
             show_seconds: false,
             accent: "blue".to_string(),
+            do_not_disturb: false,
+            airplane_mode: false,
             shortcuts: ShortcutsConfig::default(),
             lock: LockConfig::default(),
         }
@@ -240,7 +250,10 @@ impl Config {
                 "shortcuts.exit com entrada vazia (remova a entrada para desligar)".to_string(),
             ));
         }
-        if !matches!(self.accent.as_str(), "teal" | "purple" | "orange" | "blue") {
+        if !matches!(
+            self.accent.as_str(),
+            "teal" | "purple" | "orange" | "pink" | "blue"
+        ) {
             return Err(Error::Config(format!("accent inválido: {}", self.accent)));
         }
         Ok(())

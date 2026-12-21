@@ -114,6 +114,12 @@ pub struct InputState {
     modifiers: Modifiers,
     pointer_x: f64,
     pointer_y: f64,
+    /// Ponteiro já se mexeu/clicou alguma vez. Antes disso
+    /// ele nasce em (0,0) e o cursor software desenhado ali
+    /// virava o "pixel claro no canto superior esquerdo"
+    /// sobre o painel (defeito relatado) — sem movimento,
+    /// sem cursor.
+    pointer_seen: bool,
     /// Limites do layout (largura, altura) para o clamp do ponteiro.
     bounds: (u32, u32),
 }
@@ -126,6 +132,7 @@ impl Default for InputState {
             modifiers: Modifiers::default(),
             pointer_x: 0.0,
             pointer_y: 0.0,
+            pointer_seen: false,
             bounds: (1920, 1080),
         }
     }
@@ -164,18 +171,22 @@ impl InputState {
                 self.refresh_modifiers();
             }
             CompositorInputEvent::PointerMotion { x, y } => {
+                self.pointer_seen = true;
                 self.pointer_x = x;
                 self.pointer_y = y;
                 self.clamp_pointer();
             }
-            CompositorInputEvent::PointerButton { button, state } => match state {
-                PressState::Pressed => {
-                    self.buttons.insert(button);
+            CompositorInputEvent::PointerButton { button, state } => {
+                self.pointer_seen = true;
+                match state {
+                    PressState::Pressed => {
+                        self.buttons.insert(button);
+                    }
+                    PressState::Released => {
+                        self.buttons.remove(&button);
+                    }
                 }
-                PressState::Released => {
-                    self.buttons.remove(&button);
-                }
-            },
+            }
             CompositorInputEvent::PointerAxis { .. } => {
                 // Eixo não tem estado persistente no modelo.
             }
@@ -212,6 +223,13 @@ impl InputState {
     /// Posição do ponteiro (px lógicos, já com clamp).
     pub fn pointer(&self) -> (f64, f64) {
         (self.pointer_x, self.pointer_y)
+    }
+
+    /// O ponteiro já apareceu (movimento ou clique)? Sem
+    /// isto, o cursor não desenha — ele nasce em (0,0) e
+    /// virava pixel claro sobre o painel.
+    pub fn pointer_seen(&self) -> bool {
+        self.pointer_seen
     }
 
     /// O botão está pressionado?

@@ -1,28 +1,58 @@
-//! Capturas do tema visual (ADR 0053) pelo backend de
-//! software, para comparar com o mockup do usuário:
+//! Capturas da etapa visual 2 pelo backend de software,
+//! para comparar tela a tela com os mockups do usuário:
 //! `cargo run -p polvo-shell --example visual_capture -- <dir>`
-//! gera `desktop.png`, `overview.png` e `bloqueio.png`
-//! (1280×720, a resolução da especificação). As janelas do
-//! desktop são cartões SSD simulados com as medidas/cores
-//! do compositor — o que se prova aqui é o shell + tema no
-//! renderer de software, não um quadro da GPU.
+//! gera desktop/overview/grade/quick-settings/calendario/
+//! lancador/bloqueio/desbloquear/configuracoes (1280×720).
+//!
+//! Os dados são de exemplo (catálogo com os 18 apps do
+//! mockup, snapshots com Wi-Fi "Casa-5G", bateria 87%,
+//! notificações de exemplo) — o que se prova é o desenho
+//! das cenas reais no renderer de software, não serviços
+//! nem GPU. Janelas do desktop são cartões SSD simulados
+//! com as medidas/cores do compositor.
 
 use std::io::Write;
+use std::path::PathBuf;
 
 use polvo_apps::icons::IconCache;
-use polvo_apps::Catalog;
+use polvo_apps::{Catalog, DesktopEntry};
 use polvo_ipc::{Window, Workspace};
 use polvo_renderer::{Color, FontWeight, Rect, Renderer, Scene, Shadow, TextStyle};
 use polvo_renderer_software::SoftwareRenderer;
-use polvo_shell::clock::LocalTime;
+use polvo_shell::clock::{Clock, LocalTime};
+use polvo_shell::date_menu::{self, DateMenuModel};
 use polvo_shell::dock::{dock_surface_height, DockItem, DockModel};
+use polvo_shell::grid::GridModel;
+use polvo_shell::icons::GlyphCache;
+use polvo_shell::lock_ui::{self, LockMode, LockUiState};
 use polvo_shell::overview::OverviewModel;
-use polvo_shell::panel::PanelModel;
+use polvo_shell::panel::{PanelModel, PanelPopup};
+use polvo_shell::quick_settings::{self, QuickSettingsInput};
+use polvo_shell::runner::{RecentFile, RunnerModel};
+use polvo_shell::settings_ui::{self, SettingsState};
 use polvo_shell::theme::{draw_wallpaper, Theme};
+use polvo_system::audio::{AudioBackend, AudioSnapshot, SinkInfo};
+use polvo_system::bluetooth::BluetoothSnapshot;
+use polvo_system::brightness::BrightnessSnapshot;
 use polvo_system::indicators::{AudioState, BatteryState, Indicators, NetworkState};
+use polvo_system::network::{NetworkSnapshot, NmState};
+use polvo_system::notifications::{NotificationCenter, Urgency};
+use polvo_system::power::PowerSnapshot;
 
 const W: u32 = 1280;
 const H: u32 = 720;
+
+fn time() -> LocalTime {
+    LocalTime {
+        year: 2026,
+        month: 12,
+        day: 20,
+        weekday: 0,
+        hour: 20,
+        minute: 45,
+        second: 32,
+    }
+}
 
 fn indicators() -> Indicators {
     Indicators {
@@ -37,24 +67,20 @@ fn indicators() -> Indicators {
     }
 }
 
-fn panel(renderer: &mut SoftwareRenderer, theme: &Theme) -> Scene {
+fn panel_model(open: PanelPopup, activities_open: bool, workspaces_visible: bool) -> PanelModel {
     let mut panel = PanelModel::new(W, 32);
     panel.workspace_count = 2;
     panel.workspace_active = 0;
     panel.ipc_connected = true;
-    panel.tick(
-        LocalTime {
-            year: 2026,
-            month: 12,
-            day: 20,
-            weekday: 0,
-            hour: 8,
-            minute: 52,
-            second: 0,
-        },
-        indicators(),
-    );
-    panel.build_scene(theme, renderer)
+    panel.open_popup = open;
+    panel.activities_open = activities_open;
+    panel.workspaces_visible = workspaces_visible;
+    panel.tick(time(), indicators());
+    panel
+}
+
+fn panel(renderer: &mut SoftwareRenderer, theme: &Theme) -> Scene {
+    panel_model(PanelPopup::None, false, true).build_scene(theme, renderer)
 }
 
 fn dock_items() -> Vec<DockItem> {
@@ -76,12 +102,50 @@ fn dock_items() -> Vec<DockItem> {
     ]
 }
 
-fn dock(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCache) -> Scene {
+fn dock_model(highlight: bool) -> DockModel {
     let mut dock = DockModel::new(W, dock_surface_height());
     let mut items = dock_items();
     items.push(dock.items.remove(0)); // lançador por último
     dock.items = items;
-    dock.build_scene(theme, icons, renderer)
+    dock.launcher_highlight = highlight;
+    dock
+}
+
+fn dock(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCache) -> Scene {
+    dock_model(false).build_scene(theme, icons, renderer)
+}
+
+/// Catálogo de exemplo: os 18 apps do mockup da grade.
+fn sample_catalog() -> Catalog {
+    let apps = [
+        ("org.gnome.Yelp", "Ajuda"),
+        ("org.gnome.Nautilus", "Arquivos"),
+        ("org.gnome.Calculator", "Calculadora"),
+        ("org.gnome.Calendar", "Calendário"),
+        ("org.gnome.Snapshot", "Câmera"),
+        ("org.gnome.Settings", "Configurações"),
+        ("org.gnome.Contacts", "Contatos"),
+        ("org.gnome.Evolution", "E-mail"),
+        ("org.gnome.TextEditor", "Editor"),
+        ("org.gnome.eog", "Imagens"),
+        ("org.gnome.Software", "Loja"),
+        ("org.gnome.SystemMonitor", "Monitor"),
+        ("org.gnome.Music", "Música"),
+        ("org.mozilla.firefox", "Navegador"),
+        ("org.gnome.Notes", "Notas"),
+        ("org.gnome.clocks", "Relógio"),
+        ("foot", "Terminal"),
+        ("org.gnome.Totem", "Vídeos"),
+    ];
+    Catalog::from_entries(
+        apps.iter()
+            .map(|(id, name)| {
+                let mut entry = DesktopEntry::new(id, name, id);
+                entry.comment = Some("Aplicativo".to_string());
+                entry
+            })
+            .collect(),
+    )
 }
 
 /// Janela SSD simulada: sombra, barra com título centrado
@@ -186,7 +250,7 @@ fn desktop(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCache
 fn overview(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCache) -> Scene {
     let mut model = OverviewModel::new(W, H);
     model.open = true;
-    model.clock_text = "dom 20 dez  08:52".to_string();
+    model.clock_text = "dom 20 dez  20:45".to_string();
     model.workspaces = vec![
         Workspace {
             id: 1,
@@ -226,50 +290,6 @@ fn overview(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCach
     let mut scene = model.build_scene(theme, &catalog, icons, renderer);
     let dock_scene = dock(renderer, theme, icons);
     scene.extend_translated(&dock_scene, 0, H as i32 - dock_surface_height() as i32);
-    scene
-}
-
-fn lock(renderer: &mut SoftwareRenderer, theme: &Theme) -> Scene {
-    let mut scene = Scene::new();
-    // Fundo preto sólido, como a trava real.
-    scene.fill_rect(Rect::new(0, 0, W, H), theme.lock_bg, 0);
-    // Relógio grande como o da trava (HH/MM branco quente,
-    // SS cinza, dois-pontos coral) — composição da captura;
-    // a trava real pinta o dela no compositor.
-    let warm = Color::rgb(0xf5, 0xef, 0xe6);
-    let dim = Color::rgb(0x5a, 0x5a, 0x62);
-    let coral = Color::rgb(0xff, 0x6b, 0x5e);
-    let size = 190.0;
-    let parts = [("08", warm), ("52", warm), ("37", dim)];
-    let pair_w = parts
-        .iter()
-        .map(|(text, _)| {
-            renderer
-                .measure_text_styled(text, size, FontWeight::Semibold)
-                .0 as i32
-        })
-        .max()
-        .unwrap_or(215);
-    let colon_w = 46;
-    let total = pair_w * 3 + colon_w * 2;
-    let mut x = (W as i32 - total) / 2;
-    for (i, (text, color)) in parts.iter().enumerate() {
-        scene.text(
-            text,
-            x,
-            250,
-            TextStyle::new(size, *color).weight(FontWeight::Semibold),
-            None,
-        );
-        x += pair_w;
-        if i < 2 {
-            // Quadradinhos coral como os da trava real.
-            for dy in [48, 108] {
-                scene.fill_rect(Rect::new(x + 14, 250 + dy, 18, 18), coral, 4);
-            }
-            x += colon_w;
-        }
-    }
     scene
 }
 
@@ -332,14 +352,190 @@ fn write_png(path: &std::path::Path, pixels: &[u32], w: u32, h: u32) {
         .expect("escrever PNG");
 }
 
+fn grade(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCache) -> Scene {
+    let catalog = sample_catalog();
+    let mut grid = GridModel::new(W, H);
+    grid.rebuild(&catalog, &[]);
+    let mut scene = grid.build_scene(theme, icons, renderer);
+    let panel_scene = panel_model(PanelPopup::None, true, false).build_scene(theme, renderer);
+    scene.extend_translated(&panel_scene, 0, 0);
+    let dock_scene = dock_model(true).build_scene(theme, icons, renderer);
+    scene.extend_translated(&dock_scene, 0, H as i32 - dock_surface_height() as i32);
+    scene
+}
+
+fn quick_settings_capture(
+    renderer: &mut SoftwareRenderer,
+    theme: &Theme,
+    icons: &mut IconCache,
+) -> Scene {
+    let mut scene = desktop(renderer, theme, icons);
+    let panel_scene =
+        panel_model(PanelPopup::QuickSettings, false, true).build_scene(theme, renderer);
+    scene.extend_translated(&panel_scene, 0, 0);
+    let network = NetworkSnapshot {
+        available: true,
+        state: NmState::ConnectedGlobal,
+        wifi_enabled: true,
+        active_ssid: Some("Casa-5G".to_string()),
+        networks: Vec::new(),
+    };
+    let bluetooth = BluetoothSnapshot {
+        available: true,
+        powered: false,
+        discovering: false,
+        devices: Vec::new(),
+    };
+    let audio = AudioSnapshot {
+        backend: AudioBackend::PipeWire,
+        sinks: vec![SinkInfo {
+            name: "sink0".to_string(),
+            description: String::new(),
+            volume: Some(0.62),
+            muted: Some(false),
+        }],
+        default_sink: Some("sink0".to_string()),
+    };
+    let power = PowerSnapshot {
+        available: true,
+        on_battery: true,
+        battery: None,
+        profile: Some("balanced".to_string()),
+    };
+    let brightness = BrightnessSnapshot {
+        available: true,
+        level: Some(0.8),
+        device: None,
+    };
+    let input = QuickSettingsInput {
+        network: &network,
+        bluetooth: &bluetooth,
+        audio: &audio,
+        power: &power,
+        brightness: &brightness,
+        dark_mode: true,
+        do_not_disturb: false,
+        airplane_mode: false,
+        notification_count: 2,
+    };
+    let mut glyphs = GlyphCache::new();
+    let popup = quick_settings::scene(&input, Some(87), None, theme, W, renderer, &mut glyphs);
+    scene.extend_translated(&popup, 0, 0);
+    scene
+}
+
+fn calendario(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCache) -> Scene {
+    let mut scene = desktop(renderer, theme, icons);
+    let panel_scene = panel_model(PanelPopup::DateMenu, false, true).build_scene(theme, renderer);
+    scene.extend_translated(&panel_scene, 0, 0);
+    let mut center = NotificationCenter::new();
+    center.add(
+        "Loja".to_string(),
+        0,
+        String::new(),
+        "Atualizações disponíveis".to_string(),
+        "12 pacotes podem ser atualizados.".to_string(),
+        Vec::new(),
+        Urgency::Normal,
+        -1,
+    );
+    center.add(
+        "Música".to_string(),
+        0,
+        String::new(),
+        "Agora tocando".to_string(),
+        "Faixa de exemplo".to_string(),
+        Vec::new(),
+        Urgency::Normal,
+        -1,
+    );
+    let clock = Clock::utc();
+    let model = DateMenuModel::new(time());
+    let mut glyphs = GlyphCache::new();
+    let popup = date_menu::scene_at(
+        &model,
+        &center,
+        &clock,
+        time(),
+        false,
+        None,
+        theme,
+        W,
+        renderer,
+        &mut glyphs,
+    );
+    scene.extend_translated(&popup, 0, 0);
+    scene
+}
+
+fn lancador(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCache) -> Scene {
+    let mut scene = desktop(renderer, theme, icons);
+    let catalog = sample_catalog();
+    let recents = vec![
+        RecentFile {
+            name: "relatório.pdf".to_string(),
+            path: PathBuf::from("/home/teste/Documentos/relatório.pdf"),
+        },
+        RecentFile {
+            name: "foto.png".to_string(),
+            path: PathBuf::from("/home/teste/Imagens/foto.png"),
+        },
+    ];
+    let mut runner = RunnerModel::new();
+    runner.query = String::new();
+    runner.rebuild(&catalog, &recents);
+    let card = runner.build_scene(theme, icons, W, H, renderer);
+    scene.extend_translated(&card, 0, 0);
+    scene
+}
+
+fn bloqueio(renderer: &mut SoftwareRenderer, theme: &Theme) -> Scene {
+    let mut glyphs = GlyphCache::new();
+    let state = LockUiState {
+        mode: LockMode::Clock,
+        network_connected: true,
+        battery_pct: Some(87),
+        ..Default::default()
+    };
+    lock_ui::scene(&state, theme, time(), W, H, renderer, &mut glyphs)
+}
+
+fn desbloquear(renderer: &mut SoftwareRenderer, theme: &Theme) -> Scene {
+    let mut glyphs = GlyphCache::new();
+    let state = LockUiState {
+        mode: LockMode::Password,
+        user_name: "teste".to_string(),
+        password_len: 5,
+        network_connected: true,
+        battery_pct: Some(87),
+        ..Default::default()
+    };
+    lock_ui::scene(&state, theme, time(), W, H, renderer, &mut glyphs)
+}
+
+fn configuracoes(renderer: &mut SoftwareRenderer, theme: &Theme, icons: &mut IconCache) -> Scene {
+    let mut scene = Scene::new();
+    draw_wallpaper(&mut scene, theme, Rect::new(0, 0, W, H));
+    let win = Rect::new(140, 48, 1000, 560);
+    scene.shadow(win, Shadow::new(0, 10, 34, Color::rgba(0, 0, 0, 128)), 12);
+    let mut glyphs = GlyphCache::new();
+    let state = SettingsState::default();
+    let window = settings_ui::scene(&state, 1000, 560, true, renderer, &mut glyphs);
+    scene.extend_translated(&window, win.x, win.y);
+    scene.extend_translated(&panel(renderer, theme), 0, 0);
+    let dock_scene = dock(renderer, theme, icons);
+    scene.extend_translated(&dock_scene, 0, H as i32 - dock_surface_height() as i32);
+    scene
+}
+
 fn main() {
     let dir = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "docs/evidence/visual".to_string());
+        .unwrap_or_else(|| "docs/evidence/visual2".to_string());
     std::fs::create_dir_all(&dir).expect("criar diretório");
     let theme = Theme::dark();
     let mut icons = IconCache::new();
-    for (name, scene) in [
+    let screens: Vec<(&str, Scene)> = vec![
         ("desktop", {
             let mut r = SoftwareRenderer::new(W, H).unwrap();
             desktop(&mut r, &theme, &mut icons)
@@ -348,11 +544,36 @@ fn main() {
             let mut r = SoftwareRenderer::new(W, H).unwrap();
             overview(&mut r, &theme, &mut icons)
         }),
+        ("grade", {
+            let mut r = SoftwareRenderer::new(W, H).unwrap();
+            grade(&mut r, &theme, &mut icons)
+        }),
+        ("quick-settings", {
+            let mut r = SoftwareRenderer::new(W, H).unwrap();
+            quick_settings_capture(&mut r, &theme, &mut icons)
+        }),
+        ("calendario", {
+            let mut r = SoftwareRenderer::new(W, H).unwrap();
+            calendario(&mut r, &theme, &mut icons)
+        }),
+        ("lancador", {
+            let mut r = SoftwareRenderer::new(W, H).unwrap();
+            lancador(&mut r, &theme, &mut icons)
+        }),
         ("bloqueio", {
             let mut r = SoftwareRenderer::new(W, H).unwrap();
-            lock(&mut r, &theme)
+            bloqueio(&mut r, &theme)
         }),
-    ] {
+        ("desbloquear", {
+            let mut r = SoftwareRenderer::new(W, H).unwrap();
+            desbloquear(&mut r, &theme)
+        }),
+        ("configuracoes", {
+            let mut r = SoftwareRenderer::new(W, H).unwrap();
+            configuracoes(&mut r, &theme, &mut icons)
+        }),
+    ];
+    for (name, scene) in screens {
         let mut renderer = SoftwareRenderer::new(W, H).unwrap();
         renderer.draw(&scene).expect("desenhar cena");
         let path = std::path::Path::new(&dir).join(format!("{name}.png"));

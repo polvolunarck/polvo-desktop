@@ -47,6 +47,7 @@ install -m 755 "$ROOT/packaging/session/polvo-compositor-session" "$STAGE/usr/bi
 
 # Sessão, config do Niri e exemplo de config (644).
 install -m 644 "$ROOT/packaging/session/niri-polvo.kdl" "$STAGE/usr/share/polvo-desktop/niri-polvo.kdl"
+install -m 644 "$ROOT/packaging/session/foot.ini" "$STAGE/usr/share/polvo-desktop/foot.ini"
 install -m 644 "$ROOT/packaging/config-example/config.toml.example" "$STAGE/usr/share/polvo-desktop/config.toml.example"
 install -m 644 "$ROOT/packaging/session/polvo.desktop" "$STAGE/usr/share/wayland-sessions/polvo.desktop"
 install -m 644 "$ROOT/packaging/session/polvo-compositor.desktop" "$STAGE/usr/share/wayland-sessions/polvo-compositor.desktop"

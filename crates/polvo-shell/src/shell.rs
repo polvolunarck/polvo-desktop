@@ -24,13 +24,16 @@ use polvo_system::power::{Power, PowerSnapshot};
 use polvo_system::watcher::SystemWatcher;
 
 use crate::clock::Clock;
+use crate::date_menu::{self, DateMenuHit, DateMenuModel};
 use crate::dock::DockModel;
 use crate::grid::GridModel;
-use crate::notifications as notif_ui;
+use crate::icons::GlyphCache;
 use crate::overview::OverviewModel;
-use crate::panel::PanelModel;
+use crate::panel::{PanelModel, PanelPopup};
 use crate::quick_settings::{self, QuickAction, QuickSettingsInput};
+use crate::runner::{self, RecentFile, RunnerItem, RunnerModel};
 use crate::theme::Theme;
+use crate::widgets;
 
 /// Overlay aberto no momento (só um por vez).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +42,10 @@ pub enum OverlayKind {
     Grid,
     QuickSettings,
     About,
-    /// Central de notificações (Fase 6).
-    Notifications,
+    /// Calendário + notificações (mockup DateMenu).
+    DateMenu,
+    /// Lançador/busca (mockup Runner).
+    Runner,
     // NÃO há overlay de bloqueio: o da Fase 6 era falso
     // (só sinalizava o logind, sem senha nem trava — ver
     // DESENHO da Fase 35). Quem trava de verdade é o
@@ -54,6 +59,17 @@ pub struct Dirty {
     pub panel: bool,
     pub dock: bool,
     pub overlay: bool,
+    /// Banner de notificação (superfície própria no topo).
+    pub banner: bool,
+}
+
+/// Banner de notificação visível (mockup Styleguide:
+/// cartão raio 20 com sombra no topo, ~5 s).
+pub struct BannerState {
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub until: Instant,
 }
 
 /// Botões do mouse (linux/input-event-codes.h).
@@ -103,6 +119,14 @@ pub struct Shell {
     pub dock: DockModel,
     pub overview: OverviewModel,
     pub grid: GridModel,
+    pub runner: RunnerModel,
+    pub recents: Vec<RecentFile>,
+    pub date_menu: DateMenuModel,
+    glyphs: GlyphCache,
+    pub banner: Option<BannerState>,
+    last_notification_id: u32,
+    /// Desligar pede dois cliques (o segundo confirma).
+    poweroff_armed: bool,
     pub overlay: Option<OverlayKind>,
     overlay_request: Option<OverlayKind>,
     overlay_close_requested: bool,
@@ -154,6 +178,13 @@ impl Shell {
             dock: DockModel::new(1920, crate::dock::dock_surface_height()),
             overview: OverviewModel::new(1920, 1080),
             grid: GridModel::new(1920, 1080),
+            runner: RunnerModel::new(),
+            recents: Vec::new(),
+            date_menu: DateMenuModel::new(now),
+            glyphs: GlyphCache::new(),
+            banner: None,
+            last_notification_id: 0,
+            poweroff_armed: false,
             overlay: None,
             overlay_request: None,
             overlay_close_requested: false,
@@ -164,6 +195,7 @@ impl Shell {
                 panel: true,
                 dock: true,
                 overlay: false,
+                banner: false,
             },
         };
         shell.sync_dock();
@@ -237,7 +269,7 @@ impl Shell {
         self.brightness = brightness::snapshot();
         if matches!(
             self.overlay,
-            Some(OverlayKind::QuickSettings) | Some(OverlayKind::Notifications)
+            Some(OverlayKind::QuickSettings) | Some(OverlayKind::DateMenu)
         ) {
             self.dirty.overlay = true;
         }
@@ -551,7 +583,73 @@ impl Shell {
             self.sync_dock();
             self.dirty.overlay = true;
         }
+        self.check_notification_banner();
         std::mem::take(&mut self.dirty)
+    }
+
+    /// Nova notificação vira banner no topo por ~5 s —
+    /// exceto com Não perturbe ligado ou o calendário aberto
+    /// (a central guarda do mesmo jeito).
+    fn check_notification_banner(&mut self) {
+        if let Some(banner) = &self.banner {
+            if Instant::now() >= banner.until {
+                self.banner = None;
+                self.dirty.banner = true;
+            }
+        }
+        let newest = self.notifications.center().lock().ok().and_then(|c| {
+            c.notifications()
+                .last()
+                .map(|n| (n.id, n.app_name.clone(), n.summary.clone(), n.body.clone()))
+        });
+        if let Some((id, app_name, summary, body)) = newest {
+            if id > self.last_notification_id {
+                self.last_notification_id = id;
+                if !self.config.do_not_disturb && self.overlay != Some(OverlayKind::DateMenu) {
+                    self.banner = Some(BannerState {
+                        app_name,
+                        summary,
+                        body,
+                        until: Instant::now() + Duration::from_secs(5),
+                    });
+                    self.dirty.banner = true;
+                }
+                if self.overlay == Some(OverlayKind::DateMenu) {
+                    self.dirty.overlay = true;
+                }
+            }
+        }
+    }
+
+    /// Cena do banner (superfície de 420×76 no topo).
+    pub fn banner_scene(&mut self, renderer: &mut dyn Renderer) -> Scene {
+        let mut scene = Scene::new();
+        scene.clear(polvo_renderer::Color::rgba(0, 0, 0, 0));
+        if let Some(banner) = &self.banner {
+            let (app, summary, body) = (
+                banner.app_name.clone(),
+                banner.summary.clone(),
+                banner.body.clone(),
+            );
+            let rect = polvo_renderer::Rect::new(0, 8, 420, 64);
+            let theme = self.theme;
+            widgets::notification_banner(
+                &mut scene,
+                renderer,
+                &mut self.glyphs,
+                &theme,
+                rect,
+                &app,
+                &app,
+                &summary,
+                &body,
+            );
+        }
+        scene
+    }
+
+    pub fn banner_visible(&self) -> bool {
+        self.banner.is_some()
     }
 
     /// Abre um overlay (o `run()` cria a superfície).
@@ -560,6 +658,15 @@ impl Shell {
             self.grid.query.clear();
             self.grid.selected = 0;
             self.grid.rebuild(&self.catalog, &self.config.favorites);
+        }
+        if kind == OverlayKind::Runner {
+            self.runner.query.clear();
+            self.runner.selected = 0;
+            self.recents = runner::load_recent_files();
+            self.runner.rebuild(&self.catalog, &self.recents);
+        }
+        if kind == OverlayKind::DateMenu {
+            self.date_menu = DateMenuModel::new(self.clock.now());
         }
         if kind == OverlayKind::Overview {
             self.overview.query.clear();
@@ -573,13 +680,36 @@ impl Shell {
         }
         self.overlay = Some(kind);
         self.overlay_request = Some(kind);
+        self.poweroff_armed = false;
+        self.sync_panel_popup();
         self.dirty.overlay = true;
     }
 
     pub fn close_overlay(&mut self) {
         self.overlay = None;
         self.overlay_close_requested = true;
+        self.poweroff_armed = false;
+        self.sync_panel_popup();
         self.dirty.overlay = true;
+    }
+
+    /// Pílulas do painel/dock acompanham o overlay aberto
+    /// (origem a 0,28; grade realça "Mostrar aplicativos"
+    /// e esconde os pontinhos de workspace).
+    fn sync_panel_popup(&mut self) {
+        self.panel.open_popup = match self.overlay {
+            Some(OverlayKind::QuickSettings) => PanelPopup::QuickSettings,
+            Some(OverlayKind::DateMenu) => PanelPopup::DateMenu,
+            _ => PanelPopup::None,
+        };
+        self.panel.activities_open = matches!(
+            self.overlay,
+            Some(OverlayKind::Overview) | Some(OverlayKind::Grid)
+        );
+        self.panel.workspaces_visible = self.overlay != Some(OverlayKind::Grid);
+        self.dock.launcher_highlight = self.overlay == Some(OverlayKind::Grid);
+        self.dirty.panel = true;
+        self.dirty.dock = true;
     }
 
     /// Pedido de abertura pendente (o `run()` consome).
@@ -652,28 +782,120 @@ impl Shell {
             QuickAction::VolumeUp => self.volume_step(0.1),
             QuickAction::BrightnessDown => self.brightness_step(-0.1),
             QuickAction::BrightnessUp => self.brightness_step(0.1),
+            QuickAction::SetVolume(level) => self.set_volume_level(level),
+            QuickAction::SetBrightness(level) => self.set_brightness_level(level),
             QuickAction::ToggleDarkMode => self.toggle_dark_mode(),
             QuickAction::CyclePowerProfile => self.cycle_power_profile(),
+            QuickAction::ToggleDoNotDisturb => self.toggle_do_not_disturb(),
+            QuickAction::ToggleAirplaneMode => self.toggle_airplane_mode(),
+            QuickAction::Screenshot => self.screenshot(),
+            QuickAction::OpenSettings => self.open_settings(),
             QuickAction::Lock => self.lock_session(),
             QuickAction::Logout => self.logout(),
+            QuickAction::PowerOff => self.power_off(),
             QuickAction::OpenNotifications => {
-                self.open_overlay(OverlayKind::Notifications);
+                self.open_overlay(OverlayKind::DateMenu);
             }
         }
     }
 
-    /// Ação clicada nas configurações rápidas, se houver.
-    pub fn quick_settings_hit(&self, x: i32, y: i32) -> Option<QuickAction> {
-        let rows = quick_settings::build_rows(&QuickSettingsInput {
+    fn quick_input(&self) -> QuickSettingsInput<'_> {
+        QuickSettingsInput {
             network: &self.network,
             bluetooth: &self.bluetooth,
             audio: &self.audio,
             power: &self.power,
             brightness: &self.brightness,
             dark_mode: self.config.theme == "dark",
+            do_not_disturb: self.config.do_not_disturb,
+            airplane_mode: self.config.airplane_mode,
             notification_count: self.notification_count(),
-        });
-        quick_settings::hit_test(&rows, x, y, self.width())
+        }
+    }
+
+    /// Ação clicada nas configurações rápidas, se houver.
+    pub fn quick_settings_hit(&self, x: i32, y: i32) -> Option<QuickAction> {
+        let input = self.quick_input();
+        let tiles = quick_settings::build_tiles(&input);
+        let fractions = quick_settings::slider_fractions(&input);
+        quick_settings::hit_test(
+            &tiles,
+            fractions,
+            x,
+            y,
+            self.width(),
+            self.quick_status.is_some(),
+        )
+    }
+
+    /// Clique dentro do popup de configurações rápidas
+    /// (sem ação não fecha).
+    pub fn quick_settings_contains(&self, x: i32, y: i32) -> bool {
+        quick_settings::popup_rect(self.width(), self.quick_status.is_some()).contains(x, y)
+    }
+
+    /// Clique no calendário/notificações.
+    pub fn date_menu_hit(&mut self, x: i32, y: i32, renderer: &mut dyn Renderer) -> DateMenuHit {
+        match self.notifications.center().lock() {
+            Ok(center) => date_menu::hit_test(
+                &self.date_menu,
+                &center,
+                &self.clock,
+                x,
+                y,
+                self.width(),
+                renderer,
+            ),
+            Err(_) => DateMenuHit::None,
+        }
+    }
+
+    pub fn date_menu_contains(&self, x: i32, y: i32) -> bool {
+        match self.notifications.center().lock() {
+            Ok(center) => {
+                date_menu::popup_rect(&self.date_menu, self.clock.now(), &center, self.width())
+                    .contains(x, y)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Aplica o clique do calendário/notificações.
+    pub fn apply_date_menu_hit(&mut self, hit: DateMenuHit) {
+        match hit {
+            DateMenuHit::ClearAll => self.clear_notifications(),
+            DateMenuHit::Close(id) => self.close_notification(id),
+            DateMenuHit::Action(id, key) => self.invoke_notification_action(id, &key),
+            DateMenuHit::ToggleDoNotDisturb => self.toggle_do_not_disturb(),
+            DateMenuHit::PrevMonth => {
+                self.date_menu.prev_month();
+                self.dirty.overlay = true;
+            }
+            DateMenuHit::NextMonth => {
+                self.date_menu.next_month();
+                self.dirty.overlay = true;
+            }
+            DateMenuHit::None => {}
+        }
+    }
+
+    /// Enter no lançador: lança o app ou abre o arquivo.
+    pub fn runner_activate(&mut self) {
+        match self.runner.selected_item() {
+            Some(RunnerItem::App(entry)) => {
+                if let Err(e) = self.launch_app(&entry) {
+                    log::warn!("lançador: {e}");
+                }
+                self.close_overlay();
+            }
+            Some(RunnerItem::File(file)) => {
+                if let Err(e) = runner::open_recent_file(&file.path) {
+                    log::warn!("lançador: {e}");
+                }
+                self.close_overlay();
+            }
+            None => {}
+        }
     }
 
     /// Quantas notificações há na central (0 se travada).
@@ -683,14 +905,6 @@ impl Shell {
             .lock()
             .map(|c| c.len())
             .unwrap_or(0)
-    }
-
-    /// Clique na central de notificações.
-    pub fn notifications_hit(&self, x: i32, y: i32) -> notif_ui::NotificationHit {
-        match self.notifications.center().lock() {
-            Ok(center) => notif_ui::hit_test(&center, x, y, self.width()),
-            Err(_) => notif_ui::NotificationHit::None,
-        }
     }
 
     /// Dispensa uma notificação da central.
@@ -863,6 +1077,169 @@ impl Shell {
         }
     }
 
+    fn set_volume_level(&mut self, level: f32) {
+        let Some(sink) = self.default_sink_name() else {
+            self.quick_status = Some("Volume: sem sink".to_string());
+            return;
+        };
+        let level = level.clamp(0.0, 1.0);
+        match Audio::set_volume(&sink, level) {
+            Ok(()) => {
+                self.quick_status = Some(format!("Volume {:.0}%", level * 100.0));
+                self.refresh_system();
+            }
+            Err(e) => self.quick_status = Some(format!("Volume: falhou ({e})")),
+        }
+        self.dirty.overlay = true;
+    }
+
+    /// Prévia ao arrastar o slider de volume: mexe só no
+    /// snapshot local (sem D-Bus por movimento); o valor
+    /// real é aplicado ao soltar (`SetVolume`).
+    pub fn preview_volume(&mut self, level: f32) {
+        if let Some(name) = self.audio.default_sink.clone() {
+            if let Some(sink) = self.audio.sinks.iter_mut().find(|s| s.name == name) {
+                sink.volume = Some(level.clamp(0.0, 1.0));
+            }
+        }
+        self.dirty.overlay = true;
+    }
+
+    /// Prévia ao arrastar o slider de brilho (idem).
+    pub fn preview_brightness(&mut self, level: f32) {
+        if self.brightness.available {
+            self.brightness.level = Some(level.clamp(0.0, 1.0));
+        }
+        self.dirty.overlay = true;
+    }
+
+    fn set_brightness_level(&mut self, level: f32) {
+        let level = level.clamp(0.0, 1.0);
+        match brightness::set_level(level) {
+            Ok(()) => {
+                self.quick_status = Some(format!("Brilho {:.0}%", level * 100.0));
+                self.refresh_system();
+            }
+            Err(e) => self.quick_status = Some(format!("Brilho: falhou ({e})")),
+        }
+        self.dirty.overlay = true;
+    }
+
+    /// Não perturbe: persiste no config; o banner é
+    /// suprimido, a central guarda (ver tick).
+    pub fn toggle_do_not_disturb(&mut self) {
+        self.config.do_not_disturb = !self.config.do_not_disturb;
+        match self.config.save() {
+            Ok(()) => {
+                self.quick_status = Some(if self.config.do_not_disturb {
+                    "Não perturbe ativado".to_string()
+                } else {
+                    "Não perturbe desligado".to_string()
+                });
+            }
+            Err(e) => {
+                self.quick_status = Some(format!("não perturbe trocado, mas não salvou ({e})"));
+            }
+        }
+        self.dirty.overlay = true;
+    }
+
+    /// Modo avião: persiste a flag e desliga Wi-Fi e
+    /// Bluetooth de verdade (religa ao desligar). Erro de
+    /// serviço aparece no status, sem fingir.
+    fn toggle_airplane_mode(&mut self) {
+        let target = !self.config.airplane_mode;
+        self.config.airplane_mode = target;
+        let mut errors: Vec<String> = Vec::new();
+        if self.network.available {
+            let r = SystemBus::system()
+                .map(NetworkManager::new)
+                .and_then(|nm| nm.set_wireless_enabled(!target));
+            if let Err(e) = r {
+                errors.push(format!("Wi-Fi: {e}"));
+            }
+        }
+        if self.bluetooth.available {
+            let r = SystemBus::system()
+                .map(BlueZ::new)
+                .and_then(|bt| bt.set_powered(!target));
+            if let Err(e) = r {
+                errors.push(format!("Bluetooth: {e}"));
+            }
+        }
+        if let Err(e) = self.config.save() {
+            errors.push(format!("não salvou ({e})"));
+        }
+        self.quick_status = Some(if errors.is_empty() {
+            if target {
+                "Modo avião ativado".to_string()
+            } else {
+                "Modo avião desligado".to_string()
+            }
+        } else {
+            format!("Modo avião: {}", errors.join("; "))
+        });
+        self.refresh_system();
+        self.dirty.overlay = true;
+    }
+
+    /// Captura de tela via `grim` (Wayland). Sem o grim
+    /// instalado, o erro aparece — não fingimos captura.
+    fn screenshot(&mut self) {
+        let dir = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Imagens"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = self.clock.now();
+        let file = dir.join(format!(
+            "captura-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
+            stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second
+        ));
+        match std::process::Command::new("grim").arg(&file).spawn() {
+            Ok(_) => {
+                self.quick_status = Some(format!("Captura salva em {}", file.display()));
+                self.close_overlay();
+            }
+            Err(e) => {
+                self.quick_status = Some(format!("Captura falhou (grim: {e})"));
+                self.dirty.overlay = true;
+            }
+        }
+    }
+
+    /// Abre o app de Configurações (janela própria).
+    fn open_settings(&mut self) {
+        match std::process::Command::new("polvo-settings").spawn() {
+            Ok(_) => self.close_overlay(),
+            Err(e) => {
+                self.quick_status = Some(format!("Configurações: falhou ({e})"));
+                self.dirty.overlay = true;
+            }
+        }
+    }
+
+    /// Desligar: primeiro clique arma (status pede
+    /// confirmação), segundo desliga via logind.
+    fn power_off(&mut self) {
+        if !self.poweroff_armed {
+            self.poweroff_armed = true;
+            self.quick_status = Some("Clique em desligar de novo para confirmar".to_string());
+            self.dirty.overlay = true;
+            return;
+        }
+        self.poweroff_armed = false;
+        let r = SystemBus::system()
+            .map(Power::new)
+            .and_then(|p| p.power_off());
+        match r {
+            Ok(()) => log::info!("desligamento pedido ao logind"),
+            Err(e) => {
+                self.quick_status = Some(format!("Desligar: falhou ({e})"));
+                self.dirty.overlay = true;
+            }
+        }
+    }
+
     /// Pede a trava real da tela (botão Bloquear). O shell
     /// NÃO desenha tela de bloqueio: quem trava é o
     /// compositor próprio (relógio + PAM, ADR 0052 — consome
@@ -941,11 +1318,28 @@ impl Shell {
                 scene
             }
             Some(OverlayKind::Grid) => {
-                self.grid
-                    .build_scene(&self.theme, &mut self.icons, renderer)
+                // Grade com painel e dock visíveis (mockup
+                // AppGrid): mesma cena do painel/dock por
+                // cima, launcher realçado.
+                let mut scene = self
+                    .grid
+                    .build_scene(&self.theme, &mut self.icons, renderer);
+                let panel_scene = self.panel.build_scene(&self.theme, renderer);
+                scene.extend_translated(&panel_scene, 0, 0);
+                let dock_scene = self
+                    .dock
+                    .build_scene(&self.theme, &mut self.icons, renderer);
+                let dy = self.grid.height as i32 - self.dock.height as i32;
+                scene.extend_translated(&dock_scene, 0, dy);
+                scene
             }
-            Some(OverlayKind::QuickSettings) => self.quick_settings_scene(),
-            Some(OverlayKind::Notifications) => self.notifications_scene(),
+            Some(OverlayKind::QuickSettings) => self.quick_settings_scene(renderer),
+            Some(OverlayKind::DateMenu) => self.date_menu_scene(renderer),
+            Some(OverlayKind::Runner) => {
+                let (w, h) = (self.width(), self.overview.height);
+                self.runner
+                    .build_scene(&self.theme, &mut self.icons, w, h, renderer)
+            }
             Some(OverlayKind::About) => about_scene(&self.theme, self.width()),
             None => Scene::new(),
         }
@@ -958,34 +1352,63 @@ impl Shell {
     /// Cena de configurações rápidas (Fase 6): linhas montadas a
     /// partir dos snapshots reais, com toggles funcionais e
     /// "indisponível" onde não há serviço/hardware.
-    pub fn quick_settings_scene(&self) -> Scene {
-        let rows = quick_settings::build_rows(&QuickSettingsInput {
-            network: &self.network,
-            bluetooth: &self.bluetooth,
-            audio: &self.audio,
-            power: &self.power,
-            brightness: &self.brightness,
+    pub fn quick_settings_scene(&mut self, renderer: &mut dyn Renderer) -> Scene {
+        let battery_pct = match &self.indicators.battery {
+            polvo_system::indicators::BatteryState::Present { level_pct, .. } => Some(*level_pct),
+            polvo_system::indicators::BatteryState::Unavailable => None,
+        };
+        let (network, bluetooth, audio, power, brightness) = (
+            self.network.clone(),
+            self.bluetooth.clone(),
+            self.audio.clone(),
+            self.power.clone(),
+            self.brightness.clone(),
+        );
+        let input = QuickSettingsInput {
+            network: &network,
+            bluetooth: &bluetooth,
+            audio: &audio,
+            power: &power,
+            brightness: &brightness,
             dark_mode: self.config.theme == "dark",
+            do_not_disturb: self.config.do_not_disturb,
+            airplane_mode: self.config.airplane_mode,
             notification_count: self.notification_count(),
-        });
+        };
+        let theme = self.theme;
+        let width = self.width();
+        let status = self.quick_status.clone();
         quick_settings::scene(
-            &rows,
-            self.quick_status.as_deref(),
-            &self.theme,
-            self.width(),
+            &input,
+            battery_pct,
+            status.as_deref(),
+            &theme,
+            width,
+            renderer,
+            &mut self.glyphs,
         )
     }
 
-    /// Cena da central de notificações (Fase 6).
-    pub fn notifications_scene(&self) -> Scene {
+    /// Cena do calendário/notificações (mockup DateMenu).
+    pub fn date_menu_scene(&mut self, renderer: &mut dyn Renderer) -> Scene {
         use polvo_renderer::{Rect, TextStyle};
         match self.notifications.center().lock() {
-            Ok(center) => notif_ui::scene(
-                &center,
-                self.quick_status.as_deref(),
-                &self.theme,
-                self.width(),
-            ),
+            Ok(center) => {
+                let theme = self.theme;
+                let status = self.quick_status.clone();
+                let width = self.width();
+                date_menu::scene(
+                    &self.date_menu,
+                    &center,
+                    &self.clock,
+                    self.config.do_not_disturb,
+                    status.as_deref(),
+                    &theme,
+                    width,
+                    renderer,
+                    &mut self.glyphs,
+                )
+            }
             Err(_) => {
                 let mut scene = Scene::new();
                 scene.fill_rect(Rect::new(0, 0, self.width(), 200), self.theme.overlay_bg, 0);
@@ -1002,32 +1425,49 @@ impl Shell {
     }
 }
 
-/// Cena "Sobre" — informação real do binário.
+/// Cena "Sobre" — cartão popup com informação real do
+/// binário (etapa visual 2: raio 20, sombra de popup).
 pub fn about_scene(theme: &Theme, width: u32) -> Scene {
-    use polvo_renderer::{Rect, TextStyle};
+    use polvo_renderer::{FontWeight, Rect, TextStyle};
     let mut scene = Scene::new();
-    scene.fill_rect(Rect::new(0, 0, width, 400), theme.overlay_bg, 0);
-    let title = TextStyle::new(20.0, theme.card_text).bold();
-    scene.text(polvo_core::NAME, 24, 24, title, None);
+    scene.clear(polvo_renderer::Color::rgba(0, 0, 0, 0));
+    let w = 420.min(width.saturating_sub(16));
+    let card = Rect::new((width as i32 - w as i32) / 2, 40, w, 180);
+    widgets::popup_shadow(&mut scene, card, crate::metrics::RADIUS_POPUP);
+    scene.fill_rect(card, theme.popup_bg, crate::metrics::RADIUS_POPUP);
     scene.text(
-        &format!("Versão {}", polvo_core::VERSION),
-        24,
-        64,
-        TextStyle::new(16.0, theme.card_text),
+        polvo_core::NAME,
+        card.x + 20,
+        card.y + 20,
+        TextStyle::new(crate::metrics::FONT_PAGE, theme.card_text).weight(FontWeight::Semibold),
         None,
     );
     scene.text(
-        "Shell — painel, dock, overview, grade, busca, configurações rápidas e notificações.",
-        24,
-        96,
-        TextStyle::new(14.0, theme.card_text_dim),
+        &format!("Versão {}", polvo_core::VERSION),
+        card.x + 20,
+        card.y + 56,
+        TextStyle::new(crate::metrics::FONT_BODY, theme.card_text),
+        None,
+    );
+    scene.text(
+        "Shell — painel, dock, overview, grade, busca,",
+        card.x + 20,
+        card.y + 88,
+        TextStyle::new(crate::metrics::FONT_BODY, theme.card_text_dim),
+        None,
+    );
+    scene.text(
+        "configurações rápidas e notificações.",
+        card.x + 20,
+        card.y + 110,
+        TextStyle::new(crate::metrics::FONT_BODY, theme.card_text_dim),
         None,
     );
     scene.text(
         "Esc fecha",
-        24,
-        128,
-        TextStyle::new(13.0, theme.card_text_dim),
+        card.x + 20,
+        card.y + 144,
+        TextStyle::new(crate::metrics::FONT_SECONDARY, theme.card_text_dim),
         None,
     );
     scene

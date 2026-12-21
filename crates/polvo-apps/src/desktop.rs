@@ -50,6 +50,32 @@ pub struct DesktopEntry {
 }
 
 impl DesktopEntry {
+    /// Entrada mínima (capturas de evidência e testes com
+    /// catálogo controlado); o resto nasce vazio/desligado.
+    pub fn new(id: &str, name: &str, exec: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            path: PathBuf::new(),
+            name: name.to_string(),
+            generic_name: None,
+            comment: None,
+            exec: exec.to_string(),
+            icon: None,
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            terminal: false,
+            no_display: false,
+            hidden: false,
+            try_exec: None,
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+            entry_type: "Application".to_string(),
+            app_id: id.to_string(),
+        }
+    }
+}
+
+impl DesktopEntry {
     /// Nome para exibição.
     pub fn display_name(&self) -> &str {
         &self.name

@@ -231,6 +231,24 @@ impl Power {
         let _: () = pp.call("SetProfile", &profile).map_err(map_err)?;
         Ok(())
     }
+
+    /// Desliga a máquina via logind (`PowerOff(false)`, sem
+    /// interação — a confirmação é da interface, que pede
+    /// dois cliques). Erro real volta para quem chamou;
+    /// nada é fingido.
+    pub fn power_off(&self) -> Result<(), Error> {
+        const LOGIND_NAME: &str = "org.freedesktop.login1";
+        if !self.bus.has_owner(LOGIND_NAME) {
+            return Err(Error::Dbus(format!("{LOGIND_NAME} indisponível")));
+        }
+        let manager = self.bus.proxy(
+            LOGIND_NAME,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )?;
+        let _: () = manager.call("PowerOff", &false).map_err(map_err)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

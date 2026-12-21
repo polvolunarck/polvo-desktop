@@ -1,7 +1,8 @@
 # STATUS — Polvo Desktop
 
-Atualizado: 2026-12-20 -03 (tema visual do mockup —
-ADR 0053 e seção no fim deste arquivo; antes: tela de
+Atualizado: 2026-12-20 -03 (etapa visual 2 — ADR 0054
+e seção no fim deste arquivo; antes: tema visual do
+mockup ADR 0053, antes: tela de
 bloqueio real com relógio + dmabuf ADR 0052, animações
 ADR 0051,
 workspaces dinâmicos/overview IPC ADR 0050, layout
@@ -4673,3 +4674,86 @@ GitHub só envia texto UTF-8) e não foi feito neste assento.
 Depois do upload: bump `FASE` 36→37, build oficial, release
 Latest tag `fase-37`, conferir ISO/squashfs/boot. Hardware
 real/Ironlake e Wi-Fi real seguem sem prova.
+
+### Fechamento da Fase 37 (2026-12-20 noite)
+
+Upload do `.deb` feito pelo navegador (commit `afd1b9c`,
+9.408.668 bytes) e bump `FASE` 36→37 (commit `3376b2d`,
+um envio; o build intermediário do upload foi cancelado
+pela concorrência do workflow). Release oficial **"Polvo OS
+— Fase 37"**, tag `fase-37`, Latest, sem selo de
+pré-release: https://github.com/polvolunarck/polvo-OS/releases/tag/fase-37
+ISO `polvo-os-fase37.iso`, 1.511.817.216 bytes, SHA256
+`23773e2f242f4b11f9224f0f6d3382dcfd94d011d39ec53eb10957483e727bed`,
+baixada em `~/workspace/polvo-os-test32/`, `sha256sum -c` OK.
+
+**Squashfs conferido:** binários `polvo-compositor`
+(17.173.824) e `polvo-shell` (14.237.424) com hashes
+idênticos aos do `.deb` novo (`9a45d79c…`, `777a186f…`),
+`/etc/pam.d/polvo-compositor`, 4 sessões
+(gnome/niri/polvo/polvo-compositor), `user-session=gnome`
+sem autologin, teclado br/abnt2, America/Sao_Paulo,
+firmware aic8800D80 (18) + aic8800DC (22),
+firefox-esr e epiphany-browser presentes, sem chromium.
+
+**Boot VM da ISO nova** (QEMU TCG, virtio-gpu 1280×800,
+evidência `docs/evidence/fase37-ambiente/vm-fase37/`):
+greeter com usuário `polvolunarck` e relógio -03 sem
+panic; sessão do compositor próprio (autologin de usuário
+de teste descartável) com visual novo — painel Atividades
++ data/hora centrada, dock flutuante, foot SSD arredondado
+só fechar; overview centrada clicando em Atividades;
+Super+L com bloqueio preto sólido e relógio gigante;
+desbloqueio pela senha via PAM real de volta ao desktop;
+42 quadros apresentados, 0 falhas.
+
+**NÃO provado:** instalação da Fase 37 no HD (a prova de
+instalação com/sem rede foi da Fase 36; o instalador não
+mudou, mas não foi reprovado nesta ISO), hardware
+real/Ironlake, Wi-Fi real conectando pela tela, ç/acentos
+físicos, GNOME no PC real, loja com catálogo.
+
+## Etapa visual 2 — telas restantes (2026-12-20, ADR 0054)
+
+Grade de apps, configurações rápidas (popup 380, sliders e
+6 tiles com estado real, Não perturbe/Modo avião
+persistidos), calendário/notificações (popup 740, banner
+no topo suprimido por Não perturbe), lançador/busca
+(cartão 620, apps + arquivos recentes reais),
+bloqueio/desbloquear e Configurações gráficas (janela
+clara 1000×560, cliente xdg real; CLI preservada) no
+estilo do ADR 0053, a partir do zip de mockups do usuário.
+Cores em `theme.rs`, medidas em `metrics.rs`, componentes
+em `widgets.rs`; tema claro e accent do config valem nas
+telas novas.
+
+**Troca registrada:** o bloqueio sai do fundo preto sólido
+(ADR 0052) para papel de parede escurecido 0,38 (0,62 no
+desbloquear) com dois-pontos de duas cores, por instrução
+mais recente do usuário. Relógio 150/600 nunca corta;
+dica exata do mockup; PAM real mantido.
+
+Defeitos: pixel claro no canto era o cursor em (0,0) antes
+de mover (não desenha sem `pointer_seen`); separador do
+dock 28px centrado e dock sem sombra; placa de fundo na
+cor da barra contra a fresta azul nos cantos da janela
+(causa em GPU não provada); padding do terminal é do foot
+— `foot.ini` nosso com `pad=16x16` instalado e passado
+pelo autostart.
+
+Prova: capturas por software 1280×720 em
+`docs/evidence/visual2/` (desktop, overview, grade,
+quick-settings, calendario, lancador, bloqueio,
+desbloquear, configuracoes; fora do git, dados de exemplo
+declarados) comparadas com os mockups; testes de cena/
+hit-test por tela. Benchmark antes/depois em
+`docs/benchmarks/visual2.md` (renderer intocado,
+alocações idênticas, tempos dentro do ruído da máquina).
+
+**NÃO provado:** GPU/Ironlake/hardware real, PAM real na
+tela nova, Wi-Fi/Bluetooth/D-Bus reais nos tiles e nas
+Configurações, captura via `grim`, desligar pelo logind,
+xdg em compositor real, foot com a config instalada,
+troca de usuário (indisponível sem greeter, avisa na
+tela). Sem ISO/release nesta etapa; só fonte/docs no repo
+público.

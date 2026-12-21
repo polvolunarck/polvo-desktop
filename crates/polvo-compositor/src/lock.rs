@@ -1,44 +1,38 @@
-//! Tela de bloqueio real do compositor próprio (ADR 0052).
+//! Tela de bloqueio real do compositor próprio (ADR 0052,
+//! visual da etapa Visual 2 / ADR 0054).
 //!
 //! Duas travas, um estado só — nunca as duas ao mesmo tempo:
 //!
-//! - **Interna** (a do usuário): relógio gigante `HH:MM:SS`
-//!   em fundo preto, no visual aprovado na Fase 35 (branco
-//!   quente, segundos em cinza apagado, dois-pontos de
-//!   quadradinhos vermelho-coral), campo de senha discreto
-//!   que só aparece ao digitar e autenticação PAM
-//!   (`pam.rs`, em thread). Trava por atalho (`Super+L`),
-//!   por inatividade configurável, pelo botão do shell e
-//!   pelo sinal `Lock` do logind.
-//! - **Protocolo** (`ext-session-lock-v1`, que o Smithay
-//!   0.7.0 suporta): um cliente de trava externo (ex.:
-//!   gtklock) pode travar; as superfícies dele são as únicas
-//!   desenhadas e as únicas com entrada. Se o cliente morrer
-//!   travado, a sessão CONTINUA travada (é o comportamento
-//!   do protocolo — seguro, destrava matando a sessão por
-//!   outro VT).
+//! - **Interna** (a do usuário): papel de parede escurecido
+//!   0,38, relógio `HH:MM:SS` 150/600 com dois-pontos de
+//!   duas cores (cima `#f47067`, baixo branco a 55%), data
+//!   por extenso, dica de desbloquear e pílula rede/bateria;
+//!   Enter/clique/arrastar para cima/digitar abre o modo
+//!   senha (escurecimento 0,62, avatar, nome, campo pílula
+//!   com mostrar senha, Cancelar/Desbloquear, Trocar de
+//!   usuário) com autenticação PAM (`pam.rs`, em thread).
+//!   **Isto substitui o fundo preto sólido anterior** —
+//!   instrução mais recente do usuário (ADR 0054). Trava por
+//!   atalho (`Super+L`), inatividade configurável, botão do
+//!   shell e sinal `Lock` do logind.
+//! - **Protocolo** (`ext-session-lock-v1`): cliente externo
+//!   (ex.: gtklock) trava; superfícies dele são as únicas
+//!   desenhadas/com entrada. Se ele morrer travado, a sessão
+//!   CONTINUA travada (comportamento do protocolo).
 //!
-//! Enquanto travado (qualquer uma): o plano de render é
-//! vazio (janela nenhuma desenha, nem shell, nem cursor,
-//! nem fantasma de animação), o foco de teclado sai das
-//! janelas, o ponteiro não alcança cliente nenhum, grabs
-//! são cancelados e atalho nenhum do compositor funciona
-//! (nem o de sair). O modelo de janelas continua vivo atrás
-//! — desbloquear devolve tudo como estava.
+//! Enquanto travado: plano de render vazio (janela nenhuma,
+//! nem shell, nem cursor), foco fora das janelas, ponteiro
+//! só alcança os controles da trava interna (ou a superfície
+//! de protocolo), grabs cancelados, atalho nenhum funciona.
 //!
-//! Render do relógio: um `MemoryRenderBuffer` por saída,
-//! repintado só quando algo muda (segundo, pontinhos, erro)
-//! — no máximo 1×/s parado, dano só no retângulo do
-//! relógio. Zero alocação nova por quadro: sem mudança, o
-//! elemento reusa o buffer e o quadro nem é apresentado
-//! (sem dano, o `present_frames` não roda). A fonte é a
-//! "Polvo Clock" (subset só-dígitos da Noto Sans Condensed
-//! Black, a do mock, OFL — `assets/fonts/`); sem o arquivo,
-//! cai para a sans negrito do sistema e registra.
-//!
-//! Senha: vive em [`SecretString`] (zeroiza ao limpar),
-//! nunca vai para log/tela/erro — a tela mostra pontinhos e
-//! um erro genérico (campo coral), sem motivo.
+//! Render: a cena pura é a do shell (`lock_ui`), desenhada
+//! por software num `MemoryRenderBuffer` por saída, só
+//! quando algo muda (segundo/modo/pontinhos/erro) — parado,
+//! 1×/s e só a faixa do relógio é repintada
+//! (`draw_damaged`). Senha em [`SecretString`] (zeroiza ao
+//! limpar), nunca em log; texto só aparece com "mostrar
+//! senha" ligado pelo usuário. "Trocar de usuário" sem
+//! greeter nesta sessão mostra indisponível — não finge.
 
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
@@ -74,24 +68,6 @@ pub enum LockSource {
     Protocol,
 }
 
-/// Cores do visual aprovado (mock da Fase 35).
-mod colors {
-    /// Branco quente das horas/minutos.
-    pub const WARM: (u8, u8, u8) = (247, 243, 236);
-    /// Cinza bem escuro apagado dos segundos.
-    pub const SECONDS: (u8, u8, u8) = (46, 46, 46);
-    /// Vermelho-coral dos dois-pontos (único acento).
-    pub const CORAL: (u8, u8, u8) = (255, 90, 78);
-    /// Fundo do campo de senha.
-    pub const FIELD_BG: (u8, u8, u8) = (18, 18, 18);
-    /// Contorno do campo de senha.
-    pub const FIELD_BORDER: (u8, u8, u8) = (60, 60, 60);
-    /// Pontinhos da senha.
-    pub const DOTS: (u8, u8, u8) = (200, 200, 200);
-    /// Pontinhos enquanto verifica.
-    pub const DOTS_VERIFYING: (u8, u8, u8) = (110, 110, 110);
-}
-
 /// Quanto tempo o erro genérico fica na tela.
 const ERROR_SHOW: Duration = Duration::from_millis(1200);
 /// Teto de caracteres da senha (PAM aceita mais; isto é só
@@ -103,14 +79,16 @@ const REPEAT_DELAY: Duration = Duration::from_millis(500);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(45);
 
 /// Chave do que está pintado: mudou, repinta + dano.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RenderKey {
     second_of_day: u32,
     dots: usize,
-    prompt: bool,
+    password_mode: bool,
+    show_password: bool,
     error: bool,
     verifying: bool,
     caps_lock: bool,
+    status: Option<String>,
 }
 
 /// Buffers de render da trava por saída (reusados).
@@ -119,6 +97,22 @@ struct OutputLockRender {
     clock: Option<MemoryRenderBuffer>,
     clock_rect: (i32, i32, i32, i32),
     rendered_key: Option<(RenderKey, i32, i32, i32)>,
+    /// Renderizador software da cena (retido p/ dano parcial).
+    renderer: Option<polvo_renderer_software::SoftwareRenderer>,
+    renderer_size: (u32, u32),
+}
+
+impl OutputLockRender {
+    fn new() -> Self {
+        Self {
+            bg: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
+            clock: None,
+            clock_rect: (0, 0, 0, 0),
+            rendered_key: None,
+            renderer: None,
+            renderer_size: (0, 0),
+        }
+    }
 }
 
 /// Estado da tela de bloqueio (um campo no `ServerState`).
@@ -153,11 +147,16 @@ pub struct LockManager {
     last_activity: Instant,
     /// Relógio local (TZif, o mesmo do shell).
     clock: polvo_shell::clock::Clock,
-    /// Motor de texto do relógio, preguiçoso:
-    /// `None` = não tentou, `Some(None)` = sem fonte.
-    text_engine: Option<Option<polvo_text::TextEngine>>,
-    /// A fonte "Polvo Clock" carregou? (senão, sans do sistema)
-    clock_font: bool,
+    /// Modo visual: relógio ou senha (mockups Lock/Unlock).
+    mode: polvo_shell::lock_ui::LockMode,
+    /// Mostrar senha em texto (olho do campo).
+    show_password: bool,
+    /// Mensagem honesta na tela (ex.: troca de usuário).
+    status: Option<String>,
+    /// Y onde o arrastar começou (modo relógio).
+    drag_start_y: Option<f64>,
+    /// Glifos da cena (pílula/avatar/olho).
+    glyphs: polvo_shell::icons::GlyphCache,
     /// Buffers por saída.
     renders: HashMap<String, OutputLockRender>,
     /// Última chave danificada (para danificar 1×/s, não a
@@ -193,50 +192,17 @@ impl LockManager {
             idle_timeout: Duration::from_secs(300),
             last_activity: Instant::now(),
             clock: polvo_shell::clock::Clock::system(),
-            text_engine: None,
-            clock_font: false,
+            mode: polvo_shell::lock_ui::LockMode::Clock,
+            show_password: false,
+            status: None,
+            drag_start_y: None,
+            glyphs: polvo_shell::icons::GlyphCache::new(),
             renders: HashMap::new(),
             damaged_key: None,
             held_key: None,
             logind_enabled: false,
             logind_rx: None,
         }
-    }
-}
-
-/// Geometria do relógio (px lógicos), a partir das
-/// proporções do mock da Fase 35: relógio ocupando ~80% da
-/// largura, dois-pontos de 0,16em com quadradinhos de
-/// 0,085em, respiro de 0,06em entre as partes.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ClockLayout {
-    /// Tamanho da fonte (px lógicos).
-    pub font_size: f32,
-    /// Largura total do relógio.
-    pub total_width: f32,
-    /// Largura de cada par de dígitos.
-    pub pair_width: f32,
-    /// Largura da coluna dos dois-pontos.
-    pub colon_width: f32,
-    /// Respiro entre partes.
-    pub gap: f32,
-}
-
-/// Calcula a geometria: `pair_width_at_100` é a largura
-/// medida de um par de dígitos ("88") a 100px na fonte real
-/// — a fonte decide a largura, não um chute.
-pub fn clock_layout(output_w: f32, output_h: f32, pair_width_at_100: f32) -> ClockLayout {
-    // Total a 100px: 3 pares + 2 colunas (16) + 4 respiros (6).
-    let total_at_100 = 3.0 * pair_width_at_100 + 2.0 * 16.0 + 4.0 * 6.0;
-    let by_width = output_w * 0.80 / total_at_100 * 100.0;
-    // Teto pela altura (tela muito larga/baixa não estoura).
-    let font_size = by_width.min(output_h * 0.55).max(1.0);
-    ClockLayout {
-        font_size,
-        total_width: total_at_100 / 100.0 * font_size,
-        pair_width: pair_width_at_100 / 100.0 * font_size,
-        colon_width: 0.16 * font_size,
-        gap: 0.06 * font_size,
     }
 }
 
@@ -311,13 +277,6 @@ fn dead_key_char(keysym: Keysym) -> Option<char> {
         _ => None,
     }
 }
-
-/// Fonte do relógio embutida no binário (subset OFL de
-/// 3,2 KB; o `build.rs` decodifica o
-/// `assets/fonts/PolvoClock.ttf.b64` versionado — ADR
-/// 0052). Sem busca de caminho em runtime; a variável
-/// `POLVO_CLOCK_FONT` pode apontar outra fonte (dev).
-static CLOCK_FONT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/PolvoClock.ttf"));
 
 impl ServerState {
     /// A sessão está travada (qualquer trava)?
@@ -409,6 +368,10 @@ impl ServerState {
         self.lock.password.clear();
         self.lock.dead_key = None;
         self.lock.error_until = None;
+        self.lock.mode = polvo_shell::lock_ui::LockMode::Clock;
+        self.lock.show_password = false;
+        self.lock.status = None;
+        self.lock.drag_start_y = None;
         self.lock.damaged_key = None;
         self.after_lock_change();
         log::info!("tela travada (relógio)");
@@ -423,6 +386,9 @@ impl ServerState {
         self.lock.dead_key = None;
         self.lock.verifying = false;
         self.lock.error_until = None;
+        self.lock.mode = polvo_shell::lock_ui::LockMode::Clock;
+        self.lock.show_password = false;
+        self.lock.status = None;
         self.lock.protocol_surfaces.clear();
         self.lock.pending_confirmation = None;
         self.lock.held_key = None;
@@ -588,21 +554,9 @@ impl ServerState {
         // pontinhos, erro que expira) — parado, 1×/s.
         if self.lock.locked == Some(LockSource::Internal) {
             let key = self.current_render_key(now);
-            if self.lock.damaged_key != Some(key) {
+            if self.lock.damaged_key.as_ref() != Some(&key) {
                 self.lock.damaged_key = Some(key);
-                let rects: Vec<(String, (i32, i32, i32, i32))> = self
-                    .lock
-                    .renders
-                    .iter()
-                    .map(|(name, render)| (name.clone(), render.clock_rect))
-                    .collect();
-                if rects.is_empty() {
-                    self.damage_all_outputs();
-                } else {
-                    for (name, rect) in rects {
-                        self.damage_output(&name, rect);
-                    }
-                }
+                self.damage_all_outputs();
             }
         }
     }
@@ -615,10 +569,12 @@ impl ServerState {
         RenderKey {
             second_of_day: time.hour * 3600 + time.minute * 60 + time.second,
             dots,
-            prompt: dots > 0 || error || self.lock.verifying,
+            password_mode: self.lock.mode == polvo_shell::lock_ui::LockMode::Password,
+            show_password: self.lock.show_password,
             error,
             verifying: self.lock.verifying,
             caps_lock: self.lock.caps_lock,
+            status: self.lock.status.clone(),
         }
     }
 
@@ -675,16 +631,28 @@ impl ServerState {
         }
         match keysym {
             k if k.raw() == keysyms::KEY_Return || k.raw() == keysyms::KEY_KP_Enter => {
-                self.submit_password()
+                if self.lock.mode == polvo_shell::lock_ui::LockMode::Clock {
+                    // Enter no relógio abre o modo senha
+                    // (dica da tela); no modo senha, envia.
+                    self.lock.mode = polvo_shell::lock_ui::LockMode::Password;
+                    self.lock.damaged_key = None;
+                } else {
+                    self.submit_password()
+                }
             }
             k if k.raw() == keysyms::KEY_BackSpace => {
                 self.lock.dead_key = None;
                 self.lock.password.pop();
             }
             k if k.raw() == keysyms::KEY_Escape => {
+                // Esc volta ao relógio e zera a entrada.
                 self.lock.dead_key = None;
                 self.lock.password.clear();
                 self.lock.error_until = None;
+                self.lock.mode = polvo_shell::lock_ui::LockMode::Clock;
+                self.lock.show_password = false;
+                self.lock.status = None;
+                self.lock.damaged_key = None;
             }
             _ if modifiers.ctrl && keysym.raw() == keysyms::KEY_u => {
                 self.lock.dead_key = None;
@@ -720,6 +688,11 @@ impl ServerState {
     }
 
     fn push_password_char(&mut self, ch: char) {
+        // Digitar no relógio abre o modo senha já com a tecla.
+        if self.lock.mode == polvo_shell::lock_ui::LockMode::Clock {
+            self.lock.mode = polvo_shell::lock_ui::LockMode::Password;
+            self.lock.damaged_key = None;
+        }
         if self.lock.password.char_count() < MAX_PASSWORD_CHARS {
             self.lock.password.push(ch);
             // Digitar limpa o erro anterior.
@@ -757,9 +730,58 @@ impl ServerState {
         });
     }
 
-    /// Elementos da trava para uma saída (frente→fundo):
-    /// relógio/campo sobre o fundo preto, ou a
-    /// superfície do cliente de protocolo sobre ele. Só chamado travado.
+    /// Ponteiro na trava interna: clique/arrastar no
+    /// relógio abre o modo senha; no modo senha, os botões
+    /// respondem (olho, Cancelar, Desbloquear, Trocar de
+    /// usuário). Cliente nenhum recebe isto.
+    pub(crate) fn lock_pointer(&mut self, x: f64, y: f64, pressed: bool, output: (i32, i32)) {
+        use polvo_shell::lock_ui::{hit_test, LockHit, LockMode};
+        if self.lock.locked != Some(LockSource::Internal) {
+            return;
+        }
+        if !pressed {
+            self.lock.drag_start_y = None;
+            return;
+        }
+        match self.lock.mode {
+            LockMode::Clock => {
+                // Arrastar para cima (dica da tela) ou clicar:
+                // qualquer pressionar abre o modo senha; o
+                // arrasto é acompanhado em lock_pointer_motion.
+                self.lock.drag_start_y = Some(y);
+                self.lock.mode = LockMode::Password;
+                self.lock.damaged_key = None;
+            }
+            LockMode::Password => {
+                match hit_test(output.0 as u32, output.1 as u32, x as i32, y as i32) {
+                    LockHit::ToggleShowPassword => {
+                        self.lock.show_password = !self.lock.show_password;
+                        self.lock.damaged_key = None;
+                    }
+                    LockHit::Cancel => {
+                        self.lock.password.clear();
+                        self.lock.show_password = false;
+                        self.lock.status = None;
+                        self.lock.mode = LockMode::Clock;
+                        self.lock.damaged_key = None;
+                    }
+                    LockHit::Unlock => self.submit_password(),
+                    LockHit::SwitchUser => {
+                        // Sem greeter nesta sessão: honesto,
+                        // sem fingir troca de usuário.
+                        self.lock.status =
+                            Some("Troca de usuário indisponível nesta sessão".to_string());
+                        self.lock.damaged_key = None;
+                    }
+                    LockHit::Field | LockHit::None => {}
+                }
+            }
+        }
+    }
+
+    /// Elementos da trava para uma saída (frente→fundo): a
+    /// cena inteira da trava interna, ou a superfície do
+    /// cliente de protocolo sobre fundo preto. Só travado.
     pub(crate) fn push_lock_elements(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -776,10 +798,9 @@ impl ServerState {
             .unwrap_or((1920, 1080));
         let (logical_w, logical_h) = (logical_w as i32, logical_h as i32);
 
-        // Frente: relógio (interna) ou superfície (protocolo).
         match self.lock.locked {
             Some(LockSource::Internal) => {
-                self.refresh_clock_buffer(output_name, logical_w, logical_h, scale);
+                self.refresh_lock_buffer(output_name, logical_w, logical_h, scale);
                 if let Some(render) = self.lock.renders.get(output_name) {
                     if let Some(buffer) = &render.clock {
                         let (x, y, w, h) = render.clock_rect;
@@ -818,420 +839,186 @@ impl ServerState {
                         elements.push(PolvoRenderElement::Surface(element));
                     }
                 }
+                // Fundo atrás da superfície de protocolo:
+                // preto sólido (o cliente desenha o visual dele).
+                let render = self
+                    .lock
+                    .renders
+                    .entry(output_name.to_string())
+                    .or_insert_with(OutputLockRender::new);
+                render
+                    .bg
+                    .update((logical_w, logical_h), crate::visual::LOCK_BG);
+                elements.push(PolvoRenderElement::Solid(
+                    SolidColorRenderElement::from_buffer(
+                        &render.bg,
+                        Point::from((0, 0)),
+                        scale,
+                        1.0,
+                        Kind::Unspecified,
+                    ),
+                ));
             }
-            None => return,
+            None => {}
         }
-
-        // Fundo: preto sólido (pedido do usuário), sem o
-        // gradiente do papel de parede.
-        let render = self
-            .lock
-            .renders
-            .entry(output_name.to_string())
-            .or_insert_with(|| OutputLockRender {
-                bg: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
-                clock: None,
-                clock_rect: (0, 0, 0, 0),
-                rendered_key: None,
-            });
-        render
-            .bg
-            .update((logical_w, logical_h), crate::visual::LOCK_BG);
-        elements.push(PolvoRenderElement::Solid(
-            SolidColorRenderElement::from_buffer(
-                &render.bg,
-                Point::from((0, 0)),
-                scale,
-                1.0,
-                Kind::Unspecified,
-            ),
-        ));
     }
 
-    /// (Re)pinta o buffer do relógio se a chave mudou.
-    fn refresh_clock_buffer(
+    /// (Re)pinta o buffer da trava se a chave mudou. A cena
+    /// é a do shell (`lock_ui`); parado no relógio, só a
+    /// faixa do relógio/data é repintada a cada segundo.
+    fn refresh_lock_buffer(
         &mut self,
         output_name: &str,
         logical_w: i32,
         logical_h: i32,
         scale: f64,
     ) {
+        use polvo_renderer::Renderer as _;
         let key = self.current_render_key(Instant::now());
-        // Supersample inteiro (1 ou 2): texto nítido em escala
-        // fracionária sem buffer gigante.
         let supersample = (scale.ceil() as i32).clamp(1, 2);
+        // Tema/accent da configuração do usuário.
+        let config = polvo_config::Config::load_or_default().unwrap_or_default();
+        let theme = polvo_shell::theme::Theme::from_config(&config.theme, &config.accent);
+        let (network_connected, battery_pct) = lock_indicators();
+        let state = polvo_shell::lock_ui::LockUiState {
+            mode: self.lock.mode,
+            user_name: session_user().unwrap_or_default(),
+            password_len: self.lock.password.char_count(),
+            password_text: if self.lock.show_password {
+                Some(self.lock.password.reveal().to_string())
+            } else {
+                None
+            },
+            show_password: self.lock.show_password,
+            error: key.error,
+            verifying: self.lock.verifying,
+            caps_lock: self.lock.caps_lock,
+            network_connected,
+            battery_pct,
+            status: self.lock.status.clone(),
+        };
+        let mut glyphs = std::mem::take(&mut self.lock.glyphs);
+        let time_now = self.lock.clock.now();
+
         let render = self
             .lock
             .renders
             .entry(output_name.to_string())
-            .or_insert_with(|| OutputLockRender {
-                bg: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
-                clock: None,
-                clock_rect: (0, 0, 0, 0),
-                rendered_key: None,
-            });
-        if render.rendered_key == Some((key, logical_w, logical_h, supersample)) {
+            .or_insert_with(OutputLockRender::new);
+        if render.rendered_key.as_ref() == Some(&(key.clone(), logical_w, logical_h, supersample)) {
             return;
         }
-
-        // Motor de texto preguiçoso + fonte do relógio.
-        if self.lock.text_engine.is_none() {
-            let engine = match polvo_text::TextEngine::new() {
-                Ok(mut engine) => {
-                    // Fonte embutida; POLVO_CLOCK_FONT troca
-                    // por um arquivo (dev/teste visual).
-                    let mut loaded = false;
-                    if let Ok(path) = std::env::var("POLVO_CLOCK_FONT") {
-                        if !path.is_empty() {
-                            match engine.load_font_file(std::path::Path::new(&path)) {
-                                Ok(()) => loaded = engine.has_family("Polvo Clock"),
-                                Err(e) => {
-                                    log::warn!("tela de bloqueio: fonte {path} ({e})");
-                                }
-                            }
-                        }
-                    }
-                    if !loaded {
-                        engine.load_font_data(CLOCK_FONT.to_vec());
-                        loaded = engine.has_family("Polvo Clock");
-                    }
-                    if !loaded {
-                        log::warn!(
-                            "tela de bloqueio: fonte do relógio não carregou; \
-                             relógio na sans negrito do sistema"
-                        );
-                    }
-                    self.lock.clock_font = loaded;
-                    Some(engine)
-                }
-                Err(e) => {
-                    log::warn!("tela de bloqueio: sem motor de texto ({e})");
-                    None
-                }
-            };
-            self.lock.text_engine = Some(engine);
-        }
-        let family = if self.lock.clock_font {
-            Some("Polvo Clock")
-        } else {
-            None
+        let full_redraw = match &render.rendered_key {
+            Some((old, w, h, ss)) => {
+                *w != logical_w
+                    || *h != logical_h
+                    || *ss != supersample
+                    || old.password_mode != key.password_mode
+                    || key.password_mode
+            }
+            None => true,
         };
-        let Some(engine) = self.lock.text_engine.as_mut().and_then(|e| e.as_mut()) else {
+        let buf_w = (logical_w * supersample).max(1) as u32;
+        let buf_h = (logical_h * supersample).max(1) as u32;
+        if render.renderer.is_none() || render.renderer_size != (buf_w, buf_h) {
+            render.renderer = polvo_renderer_software::SoftwareRenderer::new(buf_w, buf_h);
+            render.renderer_size = (buf_w, buf_h);
+        }
+        let Some(renderer) = render.renderer.as_mut() else {
             return;
         };
-
-        let time = self.lock.clock.now();
-        let painted = paint_clock(
-            engine,
-            family,
-            logical_w,
-            logical_h,
-            supersample,
-            (time.hour, time.minute, time.second),
-            key,
+        renderer.set_scale_factor(supersample as f32);
+        let scene = polvo_shell::lock_ui::scene(
+            &state,
+            &theme,
+            time_now,
+            logical_w as u32,
+            logical_h as u32,
+            renderer,
+            &mut glyphs,
         );
+        self.lock.glyphs = glyphs;
+        if full_redraw {
+            let _ = renderer.draw(&scene);
+        } else {
+            // Só o relógio/data/pílula mudam por segundo.
+            let clock_y = (logical_h as f32 * 0.28) as i32 - 8;
+            let damage = [
+                polvo_renderer::Rect::new(0, clock_y.max(0), logical_w as u32, 280),
+                polvo_renderer::Rect::new(
+                    (logical_w - 220).max(0),
+                    0,
+                    220.min(logical_w as u32),
+                    56,
+                ),
+            ];
+            let _ = renderer.draw_damaged(&scene, &damage);
+        }
+        let pixels: Vec<u8> = renderer
+            .pixels()
+            .iter()
+            .flat_map(|px| px.to_le_bytes())
+            .collect();
+        let mut buffer = MemoryRenderBuffer::new(
+            Fourcc::Argb8888,
+            (buf_w as i32, buf_h as i32),
+            supersample,
+            Transform::Normal,
+            None,
+        );
+        {
+            let mut context = buffer.render();
+            let _ = context.draw::<_, std::convert::Infallible>(|dst| {
+                let n = dst.len().min(pixels.len());
+                dst[..n].copy_from_slice(&pixels[..n]);
+                Ok(vec![Rectangle::from_size(
+                    (buf_w as i32, buf_h as i32).into(),
+                )])
+            });
+        }
         let render = self
             .lock
             .renders
             .get_mut(output_name)
             .expect("render criado acima");
-        render.clock = Some(painted.0);
-        render.clock_rect = painted.1;
+        render.clock = Some(buffer);
+        render.clock_rect = (0, 0, logical_w, logical_h);
         render.rendered_key = Some((key, logical_w, logical_h, supersample));
     }
 }
 
-/// Pinta o relógio (+ campo, se o prompt está visível) num
-/// buffer novo e devolve `(buffer, retângulo lógico)`.
-/// Buffer em px de supersample; o retângulo é lógico.
-fn paint_clock(
-    engine: &mut polvo_text::TextEngine,
-    family: Option<&str>,
-    logical_w: i32,
-    logical_h: i32,
-    supersample: i32,
-    (hour, minute, second): (u32, u32, u32),
-    key: RenderKey,
-) -> (MemoryRenderBuffer, (i32, i32, i32, i32)) {
-    let ss = supersample as f32;
-    let pairs = [
-        (format!("{hour:02}"), colors::WARM),
-        (format!("{minute:02}"), colors::WARM),
-        (format!("{second:02}"), colors::SECONDS),
-    ];
-    // Larguras REAIS dos três pares na fonte, a 100px —
-    // medir só "88" cortava o relógio quando um par real
-    // era mais largo que ele (defeito "7:19:5" da VM).
-    let widths_at_100: Vec<f32> = pairs
-        .iter()
-        .map(|(text, _)| engine.layout_styled(text, 100.0, 900, family, None).width)
-        .collect();
-    let mean_pair_at_100 = widths_at_100.iter().sum::<f32>() / 3.0;
-    let mut layout = clock_layout(logical_w as f32, logical_h as f32, mean_pair_at_100);
-    let mut pair_layouts: Vec<_> = pairs
-        .iter()
-        .map(|(text, _)| engine.layout_styled(text, layout.font_size * ss, 900, family, None))
-        .collect();
-    // Total real no tamanho final; se passar de 92% da
-    // largura, encolhe a fonte na proporção e remede.
-    let real_total = |layout: &ClockLayout,
-                      pair_layouts: &[std::rc::Rc<polvo_text::TextLayout>]| {
-        pair_layouts.iter().map(|l| l.width).sum::<f32>() / ss
-            + 2.0 * layout.colon_width
-            + 4.0 * layout.gap
-    };
-    let mut total_width = real_total(&layout, &pair_layouts);
-    let max_total = logical_w as f32 * 0.92;
-    if total_width > max_total && total_width > 0.0 {
-        let factor = max_total / total_width;
-        layout.font_size *= factor;
-        layout.total_width *= factor;
-        layout.pair_width *= factor;
-        layout.colon_width *= factor;
-        layout.gap *= factor;
-        pair_layouts = pairs
-            .iter()
-            .map(|(text, _)| engine.layout_styled(text, layout.font_size * ss, 900, family, None))
-            .collect();
-        total_width = real_total(&layout, &pair_layouts).min(max_total);
-    }
-    layout.total_width = total_width;
-    // Altura de caixa (cap height) medida dos glifos.
-    let cap_h = pair_layouts
-        .iter()
-        .flat_map(|l| l.glyphs.iter().map(|g| g.height as f32))
-        .fold(0.0f32, f32::max)
-        .max(layout.font_size * 0.72 * ss);
-
-    // Centros verticais (mock): parado no meio; digitando, o
-    // relógio sobe e o campo aparece embaixo.
-    let clock_cy = if key.prompt {
-        logical_h as f32 * 0.36
-    } else {
-        logical_h as f32 * 0.50
-    };
-    let field_factor = (logical_w as f32 / 1920.0).clamp(0.55, 1.0);
-    let field_w = 420.0 * field_factor;
-    let field_h = 54.0 * field_factor;
-    let field_cy = logical_h as f32 * 0.62;
-
-    let pad = 16.0;
-    let rect_x = ((logical_w as f32 - layout.total_width) / 2.0 - pad).floor() as i32;
-    let clock_top = clock_cy - cap_h / ss / 2.0;
-    let rect_y = (clock_top - pad).floor() as i32;
-    let rect_w = (layout.total_width + pad * 2.0).ceil() as i32;
-    let bottom = if key.prompt {
-        field_cy + field_h / 2.0
-    } else {
-        clock_cy + cap_h / ss / 2.0
-    };
-    let rect_h = (bottom + pad).ceil() as i32 - rect_y;
-
-    let buf_w = rect_w * supersample;
-    let buf_h = rect_h * supersample;
-    let mut buffer = MemoryRenderBuffer::new(
-        Fourcc::Argb8888,
-        (buf_w, buf_h),
-        supersample,
-        Transform::Normal,
-        None,
-    );
-    {
-        let mut context = buffer.render();
-        let _ = context.draw::<_, std::convert::Infallible>(|pixels| {
-            for pixel in pixels.iter_mut() {
-                *pixel = 0;
+/// Rede/bateria reais para a pílula da trava, lidos do
+/// sysfs (sem serviço): interface não-loopback com
+/// `operstate=up` e primeira bateria com `capacity`.
+fn lock_indicators() -> (bool, Option<u8>) {
+    let mut network = false;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "lo" {
+                continue;
             }
-            let mut canvas = Canvas {
-                pixels,
-                width: buf_w,
-                height: buf_h,
-            };
-            // Origem do relógio no buffer (px de supersample).
-            let origin_x = (logical_w as f32 / 2.0 - layout.total_width / 2.0 - rect_x as f32) * ss;
-            let cap_top = (clock_cy - rect_y as f32) * ss - cap_h / 2.0;
-            let mut x = origin_x;
-            for (index, ((_, color), pair)) in pairs.iter().zip(pair_layouts.iter()).enumerate() {
-                let min_y = pair.glyphs.iter().map(|g| g.y).min().unwrap_or(0) as f32;
-                for glyph in &pair.glyphs {
-                    canvas.blit_glyph(
-                        glyph,
-                        x + glyph.x as f32,
-                        cap_top + (glyph.y as f32 - min_y),
-                        *color,
-                    );
-                }
-                x += pair.width;
-                if index < 2 {
-                    x += layout.gap * ss;
-                    // Dois-pontos: pares de quadradinhos coral.
-                    let sq = layout.font_size * 0.085 * ss;
-                    let cx = x + layout.colon_width * ss / 2.0;
-                    // O mock põe os quadrados a 0,30em e
-                    // 0,62em abaixo do topo da caixa dos
-                    // dígitos (caixa ≈ 0,72em).
-                    for frac in [0.30f32, 0.62] {
-                        canvas.fill_rect(
-                            cx - sq / 2.0,
-                            cap_top + layout.font_size * ss * frac,
-                            sq,
-                            sq,
-                            colors::CORAL,
-                        );
-                    }
-                    x += layout.colon_width * ss + layout.gap * ss;
-                }
-            }
-            if key.prompt {
-                let fx = (logical_w as f32 / 2.0 - field_w / 2.0 - rect_x as f32) * ss;
-                let fy = (field_cy - field_h / 2.0 - rect_y as f32) * ss;
-                let border = if key.error {
-                    colors::CORAL
-                } else if key.caps_lock {
-                    colors::WARM
-                } else {
-                    colors::FIELD_BORDER
-                };
-                canvas.rounded_field(
-                    fx,
-                    fy,
-                    field_w * ss,
-                    field_h * ss,
-                    field_h * ss / 2.0,
-                    colors::FIELD_BG,
-                    border,
-                    2.0 * ss,
-                );
-                // Pontinhos centrados, sem passar do campo.
-                let spacing = 26.0 * field_factor * ss;
-                let radius = 6.0 * field_factor * ss;
-                let max_dots = ((field_w * ss - 48.0 * field_factor * ss) / spacing)
-                    .floor()
-                    .max(1.0) as usize;
-                let dots = key.dots.min(max_dots);
-                let dot_color = if key.error {
-                    colors::CORAL
-                } else if key.verifying {
-                    colors::DOTS_VERIFYING
-                } else {
-                    colors::DOTS
-                };
-                let start_x = fx + field_w * ss / 2.0 - (dots as f32 - 1.0) * spacing / 2.0;
-                for i in 0..dots {
-                    canvas.fill_circle(
-                        start_x + i as f32 * spacing,
-                        fy + field_h * ss / 2.0,
-                        radius,
-                        dot_color,
-                    );
-                }
-            }
-            Ok(vec![Rectangle::from_size((buf_w, buf_h).into())])
-        });
-    }
-    (buffer, (rect_x, rect_y, rect_w, rect_h))
-}
-
-/// Desenho mínimo em pixels ARGB8888 premultiplicados
-/// (memória LE: B, G, R, A) — o mesmo formato da barra SSD.
-struct Canvas<'a> {
-    pixels: &'a mut [u8],
-    width: i32,
-    height: i32,
-}
-
-impl Canvas<'_> {
-    fn blend(&mut self, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
-        if x < 0 || y < 0 || x >= self.width || y >= self.height || alpha <= 0.0 {
-            return;
-        }
-        let at = ((y * self.width + x) * 4) as usize;
-        let inv = 1.0 - alpha;
-        self.pixels[at] = (color.2 as f32 * alpha + self.pixels[at] as f32 * inv) as u8;
-        self.pixels[at + 1] = (color.1 as f32 * alpha + self.pixels[at + 1] as f32 * inv) as u8;
-        self.pixels[at + 2] = (color.0 as f32 * alpha + self.pixels[at + 2] as f32 * inv) as u8;
-        self.pixels[at + 3] = (255.0 * alpha + self.pixels[at + 3] as f32 * inv) as u8;
-    }
-
-    fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: (u8, u8, u8)) {
-        let (x0, y0) = (x.round() as i32, y.round() as i32);
-        let (x1, y1) = ((x + w).round() as i32, (y + h).round() as i32);
-        for py in y0..y1 {
-            for px in x0..x1 {
-                self.blend(px, py, color, 1.0);
-            }
-        }
-    }
-
-    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: (u8, u8, u8)) {
-        let r = radius.ceil() as i32;
-        for py in (cy as i32 - r)..=(cy as i32 + r) {
-            for px in (cx as i32 - r)..=(cx as i32 + r) {
-                let dx = px as f32 + 0.5 - cx;
-                let dy = py as f32 + 0.5 - cy;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let alpha = (radius + 0.5 - dist).clamp(0.0, 1.0);
-                self.blend(px, py, color, alpha);
-            }
-        }
-    }
-
-    /// Campo arredondado (pílula) com contorno, via SDF.
-    #[allow(clippy::too_many_arguments)]
-    fn rounded_field(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radius: f32,
-        fill: (u8, u8, u8),
-        border: (u8, u8, u8),
-        border_w: f32,
-    ) {
-        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        let (hx, hy) = (w / 2.0 - radius, h / 2.0 - radius);
-        for py in (y.floor() as i32)..((y + h).ceil() as i32) {
-            for px in (x.floor() as i32)..((x + w).ceil() as i32) {
-                let dx = (px as f32 + 0.5 - cx).abs() - hx;
-                let dy = (py as f32 + 0.5 - cy).abs() - hy;
-                let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-                let dist = outside + dx.max(dy).min(0.0) - radius;
-                if dist <= 0.0 {
-                    let color = if dist > -border_w { border } else { fill };
-                    let alpha = (0.5 - dist).clamp(0.0, 1.0);
-                    self.blend(px, py, color, alpha);
+            if let Ok(state) = std::fs::read_to_string(entry.path().join("operstate")) {
+                if state.trim() == "up" {
+                    network = true;
+                    break;
                 }
             }
         }
     }
-
-    fn blit_glyph(
-        &mut self,
-        glyph: &polvo_text::PlacedGlyph,
-        origin_x: f32,
-        origin_y: f32,
-        color: (u8, u8, u8),
-    ) {
-        let gx = origin_x.round() as i32;
-        let gy = origin_y.round() as i32;
-        for row in 0..glyph.height as i32 {
-            for col in 0..glyph.width as i32 {
-                let index = (row * glyph.width as i32 + col) as usize;
-                let alpha = match glyph.kind {
-                    polvo_text::GlyphKind::Mask => {
-                        *glyph.data.get(index).unwrap_or(&0) as f32 / 255.0
-                    }
-                    polvo_text::GlyphKind::Color => {
-                        *glyph.data.get(index * 4 + 3).unwrap_or(&0) as f32 / 255.0
-                    }
-                };
-                if alpha > 0.0 {
-                    self.blend(gx + col, gy + row, color, alpha);
+    let mut battery = None;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten() {
+            let kind = std::fs::read_to_string(entry.path().join("type")).unwrap_or_default();
+            if kind.trim() == "Battery" {
+                if let Ok(cap) = std::fs::read_to_string(entry.path().join("capacity")) {
+                    battery = cap.trim().parse::<u8>().ok();
+                    break;
                 }
             }
         }
     }
+    (network, battery)
 }
 
 impl SessionLockHandler for ServerState {
@@ -1295,82 +1082,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_layout_occupies_most_of_width() {
-        // Par medido da Polvo Clock: ~117,2px a 100px.
-        let layout = clock_layout(1920.0, 1080.0, 117.2);
-        assert!(
-            (layout.total_width - 1920.0 * 0.80).abs() < 1.0,
-            "total {}",
-            layout.total_width
-        );
-        assert!(layout.font_size > 300.0 && layout.font_size < 500.0);
-        // Tela menor escala junto.
-        let small = clock_layout(1366.0, 768.0, 117.2);
-        assert!((small.total_width - 1366.0 * 0.80).abs() < 1.0);
-        // Tela baixíssima: teto pela altura.
-        let short = clock_layout(1920.0, 400.0, 117.2);
-        assert!(short.font_size <= 400.0 * 0.55 + 0.01);
-    }
-
-    #[test]
-    fn clock_paint_has_warm_coral_gray_and_dots() {
-        // Pinta o relógio como a tela pinta (fonte do repo) e
-        // confere as cores do mock nos pixels: branco quente
-        // nas horas, coral nos quadradinhos, cinza apagado
-        // nos segundos e pontinhos no campo.
-        let mut engine = polvo_text::TextEngine::new().expect("motor de texto");
-        engine.load_font_data(CLOCK_FONT.to_vec());
-        assert!(engine.has_family("Polvo Clock"));
-        let key = RenderKey {
-            second_of_day: 23 * 3600 + 47 * 60 + 8,
-            dots: 3,
-            prompt: true,
-            error: false,
-            verifying: false,
-            caps_lock: false,
-        };
-        let (mut buffer, rect) = paint_clock(
-            &mut engine,
-            Some("Polvo Clock"),
-            1920,
-            1080,
-            1,
-            (23, 47, 8),
-            key,
-        );
-        // Relógio ~80% da largura, centrado.
-        assert!(rect.2 > 1400 && rect.2 < 1650, "largura {}", rect.2);
-        assert!((rect.0 + rect.2 / 2 - 960).abs() <= 2);
-        let mut pixels = Vec::new();
-        {
-            let mut context = buffer.render();
-            let _ = context.draw::<_, std::convert::Infallible>(|px| {
-                pixels = px.to_vec();
-                Ok(vec![])
-            });
-        }
-        let has_color = |target: (u8, u8, u8)| {
-            pixels.chunks_exact(4).any(|p| {
-                // Memória LE: B, G, R, A.
-                (p[2] as i32 - target.0 as i32).abs() <= 2
-                    && (p[1] as i32 - target.1 as i32).abs() <= 2
-                    && (p[0] as i32 - target.2 as i32).abs() <= 2
-                    && p[3] > 250
-            })
-        };
-        assert!(has_color(colors::WARM), "branco quente");
-        assert!(has_color(colors::CORAL), "quadradinhos coral");
-        assert!(has_color(colors::SECONDS), "segundos cinza");
-        assert!(has_color(colors::DOTS), "pontinhos");
-        assert!(has_color(colors::FIELD_BG), "campo");
-        // Dump opcional para conferência visual manual:
-        // POLVO_LOCK_DUMP=/tmp/relogio.ppm cargo test ...
-        if let Ok(path) = std::env::var("POLVO_LOCK_DUMP") {
-            let mut ppm = format!("P6\n{} {}\n255\n", rect.2, rect.3).into_bytes();
-            for p in pixels.chunks_exact(4) {
-                ppm.extend_from_slice(&[p[2], p[1], p[0]]);
-            }
-            std::fs::write(path, ppm).expect("dump");
+    fn lock_indicators_read_sysfs_without_panic() {
+        // Sem hardware neste host: só não pode quebrar e a
+        // bateria, se existir, é 0–100.
+        let (_network, battery) = lock_indicators();
+        if let Some(pct) = battery {
+            assert!(pct <= 100);
         }
     }
 

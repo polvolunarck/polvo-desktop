@@ -27,6 +27,10 @@ polvo-shell = { path = "../polvo-shell" }
 # Título da barra SSD rasterizado com o motor de texto
 # próprio (cache por título/foco/largura — ver decoration.rs).
 polvo-text = { path = "../polvo-text" }
+# Cena da tela de bloqueio (lock_ui do shell) desenhada por
+# software no buffer da trava — etapa visual 2.
+polvo-renderer = { path = "../polvo-renderer" }
+polvo-renderer-software = { path = "../polvo-renderer-software" }
 smithay.workspace = true
 drm.workspace = true
 gbm.workspace = true

@@ -1,13 +1,15 @@
-//! `polvo-settings` — aplicativo de configurações (Fase 6).
+//! `polvo-settings` — aplicativo de configurações.
 //!
-//! CLI real: lê e escreve o `config.toml` (polvo-config) e executa
-//! ações de sistema (polvo-system / polvo-session). Sem interface
-//! gráfica aqui — a UI do shell (configurações rápidas) é o outro
-//! lado; este binário é o lado scriptável, com os mesmos efeitos.
+//! Sem argumentos numa sessão Wayland: abre a janela gráfica
+//! (mockup SettingsApp, etapa visual 2 — ver `gui.rs`). Com
+//! argumentos: CLI real, lê/escreve o `config.toml` e executa
+//! ações de sistema, com os mesmos efeitos.
 //!
 //! Códigos de saída: 0 ok, 1 erro de execução (valor inválido,
 //! serviço indisponível), 2 erro de uso (comando desconhecido,
 //! argumentos errados).
+
+mod gui;
 
 use polvo_apps::Catalog;
 use polvo_config::Config;
@@ -27,12 +29,13 @@ fn main() {
 fn usage() -> &'static str {
     "polvo-settings — configurações do Polvo Desktop\n\
      \n\
-     Uso: polvo-settings <comando> [args]\n\
+     Uso: polvo-settings [comando] [args]  (sem comando: janela gráfica)\n\
+     gui                           abre a janela de Configurações\n\
      \n\
      show                          mostra a config e o estado do sistema\n\
      status                        resumo de uma linha do estado do sistema\n\
      set theme dark|light          tema escuro/claro\n\
-     set accent teal|purple|orange|blue\n\
+     set accent teal|purple|orange|pink|blue\n\
      set animations on|off\n\
      set panel-height <px>         1–128\n\
      set show-seconds on|off\n\
@@ -50,6 +53,12 @@ fn usage() -> &'static str {
 }
 
 fn run(args: &[String]) -> i32 {
+    if args.is_empty() && polvo_wayland::wayland_display().is_some() {
+        return gui::run_gui();
+    }
+    if args.first().map(|a| a.as_str()) == Some("gui") {
+        return gui::run_gui();
+    }
     if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
         println!("{}", usage());
         return 0;
@@ -270,7 +279,7 @@ fn cmd_set(args: &[String]) -> i32 {
             true
         }
         "accent" => {
-            if !matches!(value, "teal" | "purple" | "orange" | "blue") {
+            if !matches!(value, "teal" | "purple" | "orange" | "pink" | "blue") {
                 eprintln!("polvo-settings: destaque inválido '{value}'");
                 return 1;
             }

@@ -50,6 +50,8 @@ pub mod mode {
     pub const WALLPAPER: f32 = 0.0;
     pub const SHADOW: f32 = 1.0;
     pub const TITLEBAR: f32 = 2.0;
+    /// Placa de fundo da janela (atrás de barra+conteúdo).
+    pub const BACKING: f32 = 3.0;
 }
 
 const PIXEL_SHADER: &str = r#"
@@ -103,6 +105,15 @@ void main() {
         float d = rounded_box(pos - center, frame_size * 0.5, u_params.x);
         float a = u_params.z * (1.0 - smoothstep(-u_params.y * 0.5, u_params.y, d));
         color = vec4(0.0, 0.0, 0.0, a);
+    } else if (u_mode > 2.5) {
+        // Placa de fundo: params.x = raio. Preenche o quadro
+        // inteiro na cor da barra, atrás do conteúdo — sem
+        // ela, a fresta de 1px entre barra e conteúdo (e o
+        // AA dos cantos) mostrava o papel de parede azul
+        // como uma linha clara nos cantos superiores.
+        float d = rounded_box(pos - size * 0.5, size * 0.5, u_params.x);
+        float cover = 1.0 - smoothstep(-0.5, 0.5, d);
+        color = vec4(u_color_a.rgb, cover);
     } else {
         // Barra SSD: params = (raio, altura barra, diametro
         // fechar, margem fechar). Cantos superiores

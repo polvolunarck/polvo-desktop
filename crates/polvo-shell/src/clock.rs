@@ -26,6 +26,63 @@ const WEEKDAYS: [&str; 7] = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
 const MONTHS: [&str; 12] = [
     "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
 ];
+const WEEKDAYS_FULL: [&str; 7] = [
+    "domingo",
+    "segunda-feira",
+    "terça-feira",
+    "quarta-feira",
+    "quinta-feira",
+    "sexta-feira",
+    "sábado",
+];
+const MONTHS_FULL: [&str; 12] = [
+    "janeiro",
+    "fevereiro",
+    "março",
+    "abril",
+    "maio",
+    "junho",
+    "julho",
+    "agosto",
+    "setembro",
+    "outubro",
+    "novembro",
+    "dezembro",
+];
+
+/// Nome do mês por extenso (1–12).
+pub fn month_name(month: u32) -> &'static str {
+    MONTHS_FULL[(month.saturating_sub(1)) as usize % 12]
+}
+
+/// Dias no mês (ano bissexto incluído).
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Dia da semana (0=domingo) de uma data civil.
+pub fn weekday_of(year: i32, month: u32, day: u32) -> u32 {
+    // days_from_civil (Hinnant), inverso de civil_from_days.
+    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    (days + 4).rem_euclid(7) as u32
+}
 
 impl LocalTime {
     /// "18:42".
@@ -57,6 +114,17 @@ impl LocalTime {
             self.day,
             MONTHS[(self.month.saturating_sub(1)) as usize % 12],
             self.format_time()
+        )
+    }
+
+    /// "domingo, 20 de dezembro" — data por extenso da
+    /// tela de bloqueio (mockup Lock).
+    pub fn format_long_date(&self) -> String {
+        format!(
+            "{}, {} de {}",
+            WEEKDAYS_FULL[self.weekday as usize % 7],
+            self.day,
+            month_name(self.month)
         )
     }
 

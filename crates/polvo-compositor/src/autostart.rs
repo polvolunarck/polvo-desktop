@@ -32,6 +32,24 @@ pub struct AutostartCommand {
     pub name: String,
     /// Programa (caminho absoluto ou nome no `PATH`).
     pub program: PathBuf,
+    /// Argumentos (ex.: `--config=…` do foot).
+    pub args: Vec<String>,
+}
+
+/// Config do foot instalada (respiro interno de 16px +
+/// cores da janela escura). O padding é do cliente foot,
+/// não do compositor — sem a config, o texto encosta na
+/// borda. `None` sem o arquivo: foot abre com o padrão dele.
+pub fn foot_config_arg(exe_dir: Option<&Path>) -> Option<String> {
+    let mut candidates = vec![PathBuf::from("/usr/share/polvo-desktop/foot.ini")];
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("../share/polvo-desktop/foot.ini"));
+        candidates.push(dir.join("foot.ini"));
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .map(|path| format!("--config={}", path.display()))
 }
 
 /// Um filho do autostart vivo (ou ainda não recolhido).
@@ -55,10 +73,12 @@ pub fn default_commands(exe_dir: Option<&Path>) -> Vec<AutostartCommand> {
         AutostartCommand {
             name: "polvo-shell".to_string(),
             program: shell,
+            args: Vec::new(),
         },
         AutostartCommand {
             name: "foot".to_string(),
             program: PathBuf::from("foot"),
+            args: foot_config_arg(exe_dir).into_iter().collect(),
         },
     ]
 }
@@ -105,6 +125,7 @@ pub fn spawn_commands(
     let mut children = Vec::new();
     for command in commands {
         let mut cmd = Command::new(&command.program);
+        cmd.args(&command.args);
         cmd.stdin(Stdio::null());
         for (key, value) in child_env(socket_name, ipc_socket) {
             cmd.env(key, value);
@@ -221,10 +242,12 @@ mod tests {
             AutostartCommand {
                 name: "inexistente".to_string(),
                 program: PathBuf::from("/nonexistent/polvo-autostart-test"),
+                args: Vec::new(),
             },
             AutostartCommand {
                 name: "true".to_string(),
                 program: PathBuf::from("true"),
+                args: Vec::new(),
             },
         ];
         let mut children = spawn_commands(&commands, "wayland-9", None);

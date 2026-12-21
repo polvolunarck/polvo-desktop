@@ -232,7 +232,7 @@ impl OverviewModel {
         scene.gradient(full, theme.overview_gradient(), 0);
         draw_soft_circles(&mut scene, theme, full);
         self.draw_panel_strip(&mut scene, theme, renderer);
-        self.draw_search(&mut scene, theme);
+        self.draw_search(&mut scene, theme, renderer);
         self.draw_workspaces(&mut scene, theme);
         self.draw_windows(&mut scene, theme, catalog, icons, renderer);
         scene
@@ -257,7 +257,7 @@ impl OverviewModel {
             act_w as u32 + 24,
             metrics::PANEL_PILL_HEIGHT,
         );
-        scene.fill_rect(pill, theme.panel_pill_bg, metrics::PANEL_PILL_RADIUS);
+        scene.fill_rect(pill, theme.panel_pill_open_bg, metrics::PANEL_PILL_RADIUS);
         scene.text(
             "Atividades",
             pill.x + 12,
@@ -282,27 +282,19 @@ impl OverviewModel {
         }
     }
 
-    fn draw_search(&mut self, scene: &mut Scene, theme: &Theme) {
+    fn draw_search(&mut self, scene: &mut Scene, theme: &Theme, renderer: &mut dyn Renderer) {
         let rect = self.search_rect();
-        let bg = if theme.light {
-            Color::rgba(0x1d, 0x1d, 0x23, 0x14)
-        } else {
-            Color::rgba(255, 255, 255, 0x24)
-        };
-        scene.fill_rect(rect, bg, metrics::OVERVIEW_SEARCH_RADIUS);
-        let lupa = self.glyphs.glyph(Glyph::Search, theme.card_text, 16);
-        scene.image(Rect::new(rect.x + 16, rect.y + 12, 16, 16), lupa, 1.0);
-        let (text, color) = if self.query.is_empty() {
-            ("Digite para pesquisar", theme.card_text_dim)
-        } else {
-            (self.query.as_str(), theme.card_text)
-        };
-        scene.text(
-            text,
-            rect.x + 42,
-            rect.y + (rect.height as i32 - 14) / 2,
-            TextStyle::new(14.0, color),
+        let query = self.query.clone();
+        crate::widgets::search_field(
+            scene,
+            renderer,
+            &mut self.glyphs,
+            theme,
+            rect,
+            &query,
+            "Digite para pesquisar",
             None,
+            metrics::FONT_BODY,
         );
     }
 

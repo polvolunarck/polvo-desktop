@@ -24,7 +24,18 @@ use crate::theme::Theme;
 pub enum PanelHit {
     Activities,
     QuickSettings,
+    DateMenu,
     None,
+}
+
+/// Popup aberto a partir do painel (a pílula de origem
+/// fica a 0,28 de branco, como no mockup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelPopup {
+    #[default]
+    None,
+    QuickSettings,
+    DateMenu,
 }
 
 /// Geometria calculada do painel (para cena e hit-test).
@@ -48,6 +59,13 @@ pub struct PanelModel {
     /// Total de workspaces e índice do ativo (indicador).
     pub workspace_count: usize,
     pub workspace_active: usize,
+    /// Popup aberto (pílula de origem realçada a 0,28).
+    pub open_popup: PanelPopup,
+    /// Atividades realçada (overview/grade abertas).
+    pub activities_open: bool,
+    /// Pontinhos de workspace visíveis (some na grade,
+    /// como no mockup AppGrid).
+    pub workspaces_visible: bool,
     glyphs: GlyphCache,
 }
 
@@ -74,6 +92,9 @@ impl PanelModel {
             show_seconds: false,
             workspace_count: 1,
             workspace_active: 0,
+            open_popup: PanelPopup::None,
+            activities_open: false,
+            workspaces_visible: true,
             glyphs: GlyphCache::new(),
         }
     }
@@ -150,9 +171,9 @@ impl PanelModel {
         let (clock_w, _) =
             renderer.measure_text_styled(&clock_text, metrics::PANEL_FONT_SIZE, FontWeight::Medium);
         let clock = Rect::new(
-            (self.width as i32 - clock_w as i32) / 2,
+            (self.width as i32 - clock_w as i32 - 24) / 2,
             pill_y,
-            clock_w as u32,
+            clock_w as u32 + 24,
             metrics::PANEL_PILL_HEIGHT,
         );
         // Pílula de indicadores à direita: rede, som, bateria
@@ -186,7 +207,10 @@ impl PanelModel {
         let mut scene = Scene::new();
         // Clear + fundo sólido: o quadro anterior nunca aparece
         // atrás (o defeito do título fantasma).
-        scene.clear(theme.panel_bg);
+        // Clear transparente: o fundo sólido abaixo cobre a
+        // superfície inteira e a cena pode ser composta sobre
+        // a grade sem apagar o fundo dela.
+        scene.clear(polvo_renderer::Color::rgba(0, 0, 0, 0));
         scene.fill_rect(Rect::new(0, 0, self.width, self.height), theme.panel_bg, 0);
         let layout = self.layout(renderer);
         let text_y =
@@ -194,7 +218,11 @@ impl PanelModel {
         // Atividades.
         scene.fill_rect(
             layout.activities,
-            theme.panel_pill_bg,
+            if self.activities_open {
+                theme.panel_pill_open_bg
+            } else {
+                theme.panel_pill_bg
+            },
             metrics::PANEL_PILL_RADIUS,
         );
         scene.text(
@@ -205,7 +233,12 @@ impl PanelModel {
             None,
         );
         // Workspaces: ativo branco, demais translúcidos.
-        for (i, rect) in layout.workspaces.iter().enumerate() {
+        for (i, rect) in layout
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|_| self.workspaces_visible)
+        {
             let color = if i == self.workspace_active {
                 theme.panel_text
             } else {
@@ -218,29 +251,41 @@ impl PanelModel {
             };
             scene.fill_rect(*rect, color, metrics::WORKSPACE_DOT / 2);
         }
-        // Relógio centrado (pílula transparente no mockup: só o
-        // texto). Sem IPC, o aviso fica discreto ao lado.
+        // Relógio centrado: pílula transparente no repouso,
+        // 0,28 com o calendário aberto. Sem IPC, o aviso fica
+        // discreto ao lado.
+        if self.open_popup == PanelPopup::DateMenu {
+            scene.fill_rect(
+                layout.clock,
+                theme.panel_pill_open_bg,
+                metrics::PANEL_PILL_RADIUS,
+            );
+        }
         scene.text(
             &self.clock_text(),
-            layout.clock.x,
+            layout.clock.x + 12,
             text_y(layout.clock),
             TextStyle::new(metrics::PANEL_FONT_SIZE, theme.panel_text).weight(FontWeight::Medium),
             None,
         );
         if !self.ipc_connected {
-            let (w, _) = renderer.measure_text("sem compositor", 11.0);
+            let (w, _) = renderer.measure_text("sem compositor", metrics::FONT_SECONDARY);
             scene.text(
                 "sem compositor",
                 layout.clock.x - w as i32 - 12,
                 text_y(layout.clock) + 1,
-                TextStyle::new(11.0, theme.panel_text_dim),
+                TextStyle::new(metrics::FONT_SECONDARY, theme.panel_text_dim),
                 None,
             );
         }
         // Pílula de indicadores: ícones de traço reais do estado.
         scene.fill_rect(
             layout.indicators,
-            theme.panel_pill_bg,
+            if self.open_popup == PanelPopup::QuickSettings {
+                theme.panel_pill_open_bg
+            } else {
+                theme.panel_pill_bg
+            },
             metrics::PANEL_PILL_RADIUS,
         );
         let icon_y = layout.indicators.y
@@ -323,6 +368,8 @@ impl PanelModel {
             PanelHit::Activities
         } else if layout.indicators.contains(x, y) {
             PanelHit::QuickSettings
+        } else if layout.clock.contains(x, y) {
+            PanelHit::DateMenu
         } else {
             PanelHit::None
         }
@@ -386,11 +433,17 @@ mod tests {
         let mut m = model();
         let mut r = SoftwareRenderer::new(1280, 32).unwrap();
         let scene = m.build_scene(&Theme::dark(), &mut r);
-        // Primeira coisa: Clear sólido (sem fantasma).
+        // Clear transparente + fundo sólido por cima: a cena
+        // compõe sobre a grade sem apagar o fundo dela.
         assert!(matches!(
             scene.commands[0],
-            polvo_renderer::DrawCommand::Clear(c) if c == Theme::dark().panel_bg
+            polvo_renderer::DrawCommand::Clear(c) if c.a == 0
         ));
+        assert!(scene.commands.iter().any(|c| matches!(
+            c,
+            polvo_renderer::DrawCommand::FillRect { color, .. }
+                if *color == Theme::dark().panel_bg
+        )));
         let texts: Vec<&str> = scene
             .commands
             .iter()
@@ -426,7 +479,7 @@ mod tests {
             m.hit_test(l.indicators.x + 2, 16, &mut r),
             PanelHit::QuickSettings
         );
-        assert_eq!(m.hit_test(640, 16, &mut r), PanelHit::None);
+        assert_eq!(m.hit_test(640, 16, &mut r), PanelHit::DateMenu);
     }
 
     #[test]

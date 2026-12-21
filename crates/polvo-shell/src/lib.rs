@@ -8,20 +8,24 @@
 //! com Niri — ver `docs/STATUS.md` e `docs/decisions/0008-shell-fase4.md`.
 
 pub mod clock;
+pub mod date_menu;
 pub mod dock;
 pub mod grid;
 pub mod icons;
 pub mod keys;
+pub mod lock_ui;
 pub mod metrics;
-pub mod notifications;
 pub mod overview;
 pub mod panel;
 pub mod quick_settings;
+pub mod runner;
 pub mod search;
+pub mod settings_ui;
 pub mod shell;
 pub mod shell_run;
 pub mod theme;
 pub mod util;
+pub mod widgets;
 
 pub use shell::{OverlayKind, Shell};
 pub use shell_run::run;

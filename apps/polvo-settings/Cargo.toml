@@ -15,3 +15,10 @@ polvo-apps = { path = "../../crates/polvo-apps" }
 polvo-system = { path = "../../crates/polvo-system" }
 polvo-session = { path = "../../crates/polvo-session" }
 polvo-ipc = { path = "../../crates/polvo-ipc" }
+# Janela gráfica (etapa visual 2): cena do shell + cliente
+# xdg-toplevel + desenho por software.
+polvo-shell = { path = "../../crates/polvo-shell" }
+polvo-wayland = { path = "../../crates/polvo-wayland" }
+polvo-renderer = { path = "../../crates/polvo-renderer" }
+polvo-renderer-software = { path = "../../crates/polvo-renderer-software" }
+libc.workspace = true
